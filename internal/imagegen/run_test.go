@@ -160,9 +160,8 @@ func installFixture(src, dst string) error {
 	if err := os.MkdirAll(filepath.Dir(dst), 0700); err != nil {
 		return err
 	}
-	if err := os.Link(src, dst); err == nil || os.IsExist(err) {
-		return nil
-	}
+	// Windows can prevent removing a hard link to the running test binary.
+	// Each fixture needs its own file so TempDir can remove it after it exits.
 	in, err := os.Open(src)
 	if err != nil {
 		return err
