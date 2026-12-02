@@ -15,7 +15,7 @@ Windows 安装包可在 KeyDock 服务的 `/software` 下载。安装需要管�
 
 后续可直接使用同一台电脑保存的设备授权重新同步。管理员轮换设备接入密钥或更换服务器地址后，请填写对应的新密钥。个人模型 Key 轮换后，再同步即可更新 Codex。[Codex 安装指南](https://developers.openai.com/codex/quickstart/) · [KeyDock 服务端设备接入说明](https://github.com/yungor-ai/yungor-keydock/blob/main/docs/device-connect.md)
 
-服务端未提供模型时，接入助手默认使用 `gpt-6.2-sol`。连接后以服务端明确下发的模型为准。
+首次接入使用服务端下发的默认模型。服务端未指定时使用 `gpt-6.2-sol`。同一个 KeyDock 网关重新连接时，助手会保留你在 Codex 中改选的本机模型。「Codex 配置」显示本机配置结果，「模型连通」单独显示实际请求结果。
 
 ## 检查更新
 

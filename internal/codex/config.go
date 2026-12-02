@@ -24,11 +24,15 @@ func validInputs(base, model, key string) error {
 		return errors.New("模型网关必须是无凭据、查询参数和片段的 HTTPS 地址")
 	}
 	for _, value := range []string{model, key} {
-		if value == "" || value != strings.TrimSpace(value) || !utf8.ValidString(value) || strings.IndexFunc(value, unicode.IsControl) >= 0 {
+		if !validValue(value) {
 			return errors.New("模型或 API Key 为空或包含无效字符")
 		}
 	}
 	return nil
+}
+
+func validValue(value string) bool {
+	return value != "" && value == strings.TrimSpace(value) && utf8.ValidString(value) && strings.IndexFunc(value, unicode.IsControl) == -1
 }
 
 // JSON strings containing normal path/label characters are also TOML basic strings.

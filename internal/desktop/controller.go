@@ -33,7 +33,7 @@ type Backend struct {
 	Apply              func(home, stateDir, base, model, key string) error
 	Restore            func(home, stateDir string) error
 	Configured         func(home, stateDir string) bool
-	Matches            func(home, stateDir, base, model, key string) bool
+	MatchingModel      func(home, stateDir, base, key string) (string, error)
 	Protect, Unprotect func([]byte) ([]byte, error)
 	Fetch              func(context.Context, string, string) (connect.DeviceConfig, error)
 	TestModel          func(context.Context, connect.Profile) error
@@ -42,7 +42,8 @@ type Backend struct {
 func SystemBackend(stateDir string) Backend {
 	client := connect.Client{}
 	return Backend{
-		Apply: codex.Apply, Restore: codex.Restore, Configured: codex.Configured, Matches: codex.Matches,
+		Apply: codex.Apply, Restore: codex.Restore,
+		Configured: codex.Configured, MatchingModel: codex.MatchingModel,
 		Protect:   func(data []byte) ([]byte, error) { return codex.ProtectForState(stateDir, data) },
 		Unprotect: func(data []byte) ([]byte, error) { return codex.UnprotectForState(stateDir, data) },
 		Fetch:     client.Fetch, TestModel: client.TestModel,
@@ -116,9 +117,17 @@ func (c *Controller) State() State {
 	c.mu.RLock()
 	p, checkedAt, refreshFailed := c.device, c.checkedAt, c.refreshFailed
 	c.mu.RUnlock()
+	var model string
+	if p.Key != "" {
+		model, _ = c.ops.MatchingModel(c.home, c.stateDir, p.BaseURL, p.Key)
+	}
+	displayModel := model
+	if displayModel == "" {
+		displayModel = p.Model
+	}
 	mode := c.ActiveProxyMode()
-	return State{ServerURL: p.ServerURL, Device: p.DeviceName, Model: p.Model, Base: p.BaseURL, Paired: p.DeviceKey != "" && p.ServerURL != "",
-		Configured: p.Key != "" && c.ops.Matches(c.home, c.stateDir, p.BaseURL, p.Model, p.Key),
+	return State{ServerURL: p.ServerURL, Device: p.DeviceName, Model: displayModel, Base: p.BaseURL, Paired: p.DeviceKey != "" && p.ServerURL != "",
+		Configured: model != "",
 		Restorable: c.ops.Configured(c.home, c.stateDir), Proxy: mode != "", Subscription: p.SubscriptionURL != "",
 		ProxyMode: mode, ProxyAddress: c.ProxyAddress(), SubscriptionCheckedAt: checkedAt, SubscriptionUpdatedAt: p.SubscriptionUpdatedAt, SubscriptionRefreshFailed: refreshFailed}
 }
@@ -272,20 +281,26 @@ func (c *Controller) checkAccess(ctx context.Context, setup *accessSetup, report
 	} else {
 		check("codex", "running", "正在核对本机 Codex 配置…", nil)
 	}
-	if err == nil && !c.ops.Matches(c.home, c.stateDir, p.BaseURL, p.Model, p.Key) {
-		err = errors.New("本机 Codex 配置与服务端不一致，请点击「连接并测试」同步")
+	var activeModel string
+	if err == nil {
+		activeModel, err = c.ops.MatchingModel(c.home, c.stateDir, p.BaseURL, p.Key)
 	}
 	var problems []error
 	if err != nil {
 		problems = append(problems, stepError("codex", err))
-		check("model", "skipped", "Codex 配置未就绪，已跳过模型请求", nil)
+		check("model", "skipped", "本机 Codex 配置未就绪，已跳过模型请求", nil)
 	} else {
-		check("codex", "ok", "已配置模型 "+p.Model, nil)
-		check("model", "running", "正在发送一条简短的模型请求…", nil)
+		message := "本机默认模型：" + activeModel
+		if activeModel != p.Model {
+			message += "（管理员默认：" + p.Model + "）"
+		}
+		p.Model = activeModel
+		check("codex", "ok", message, nil)
+		check("model", "running", "正在测试网关模型 "+p.Model+"…", nil)
 		if err = c.ops.TestModel(ctx, p); err != nil {
-			problems = append(problems, stepError("model", err))
+			problems = append(problems, stepError("model", fmt.Errorf("网关模型 %s：%w", p.Model, err)))
 		} else {
-			check("model", "ok", "已收到模型回复", nil)
+			check("model", "ok", "网关模型 "+p.Model+" 已回复", nil)
 		}
 	}
 	switch {

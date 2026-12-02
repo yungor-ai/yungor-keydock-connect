@@ -116,27 +116,37 @@ func inlineProviderEdit(body []byte, n *unstable.Node) (edit, bool) {
 	return edit{}, false
 }
 
-// Three-way undo: require the live managed values to match our last installation.
-// Remove just those expressions and put back the previous selection. Keeping the
-// live source bytes outside the edits preserves comments and newly trusted projects.
+func (s *state) managedSettings(current snapshot) (map[string]any, error) {
+	if s.Active == nil || !current.Present {
+		return nil, conflict
+	}
+	live, err := parseSettings(current.Data)
+	if err != nil {
+		return nil, conflict
+	}
+	if current.digest() == s.Active.Digest {
+		return live, nil
+	}
+	installed, err := render(nil, s.Active.BaseURL, s.Active.Model, s.Active.Command)
+	if err != nil {
+		return nil, conflict
+	}
+	ours, err := parseSettings(installed)
+	if err != nil || live["model_provider"] != ours["model_provider"] || !reflect.DeepEqual(providerValues(live), providerValues(ours)) {
+		return nil, conflict
+	}
+	return live, nil
+}
+
+// Restore the original provider and model while preserving edits to other settings.
+// Codex can change the model selection without changing the managed provider.
 func (s *state) unconfigured(current snapshot) (snapshot, error) {
 	if current.digest() == s.expected() {
 		return s.Original, nil
 	}
-	if s.Active == nil || !current.Present {
-		return snapshot{}, conflict
-	}
-	installed, err := render(s.Original.Data, s.Active.BaseURL, s.Active.Model, s.Active.Command)
+	live, err := s.managedSettings(current)
 	if err != nil {
-		return snapshot{}, conflict
-	}
-	ours, err := parseSettings(installed)
-	if err != nil {
-		return snapshot{}, conflict
-	}
-	live, err := parseSettings(current.Data)
-	if err != nil || live["model"] != ours["model"] || live["model_provider"] != ours["model_provider"] || !reflect.DeepEqual(providerValues(live), providerValues(ours)) {
-		return snapshot{}, conflict
+		return snapshot{}, err
 	}
 	original, err := parseSettings(s.Original.Data)
 	if err != nil {
@@ -182,6 +192,13 @@ func (s *state) unconfigured(current snapshot) (snapshot, error) {
 	var output bytes.Buffer
 	if len(body) != len(current.Data) {
 		output.Write(bom)
+	}
+	if raw, hadModel := originalValues["model"]; hadModel && live["model"] == nil {
+		newline := "\n"
+		if bytes.Contains(body, []byte("\r\n")) {
+			newline = "\r\n"
+		}
+		output.WriteString("model = " + raw + newline)
 	}
 	last := 0
 	for _, e := range edits {

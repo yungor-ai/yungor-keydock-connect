@@ -289,6 +289,106 @@ func TestThreeWayRestoreAndReconfigure(t *testing.T) {
 	}
 }
 
+func TestReapplyKeepsModelChangedInCodex(t *testing.T) {
+	store, home, dir := testStore(t), t.TempDir(), t.TempDir()
+	path := filepath.Join(home, "config.toml")
+	mustWrite(t, path, "model = 'original'\nmodel_provider = 'openai'\n")
+	if err := store.apply(home, dir, gateway, "assigned", "first-key"); err != nil {
+		t.Fatal(err)
+	}
+	live := strings.Replace(read(t, path), `model = "assigned"`, `model = "preferred"`, 1)
+	const extra = "\n[projects.'new']\ntrust_level = 'trusted'\n"
+	mustWrite(t, path, live+extra)
+	if model, err := store.matchingModel(home, dir, gateway, "first-key"); model != "preferred" || err != nil {
+		t.Fatalf("check did not pick up the live preference: %q, %v", model, err)
+	}
+	if got := read(t, path); got != live+extra {
+		t.Fatal("checking the live model wrote the config")
+	}
+	for _, update := range []struct{ base, model string }{{gateway, "new-default"}, {gateway + "/", "another-default"}} {
+		if err := store.apply(home, dir, update.base, update.model, "next-key"); err != nil {
+			t.Fatal(err)
+		}
+		if !store.matches(home, dir, update.base, "preferred", "next-key") || store.matches(home, dir, update.base, update.model, "next-key") {
+			t.Fatal("reapply changed the preferred model")
+		}
+	}
+	const alternate = "https://another.example.test/v1"
+	if err := store.apply(home, dir, alternate, "alternate-default", "alternate-key"); err != nil {
+		t.Fatal(err)
+	}
+	if !store.matches(home, dir, alternate, "alternate-default", "alternate-key") {
+		t.Fatal("a different gateway did not start with its assigned model")
+	}
+	if err := store.restore(home, dir); err != nil {
+		t.Fatal(err)
+	}
+	if restored := read(t, path); !strings.Contains(restored, "model = 'original'\nmodel_provider = 'openai'\n") || !strings.Contains(restored, extra) {
+		t.Fatal("restore lost original selection or recent project trust")
+	}
+}
+
+func TestMissingLocalModelFollowsDefault(t *testing.T) {
+	store, home, dir := testStore(t), t.TempDir(), t.TempDir()
+	path := filepath.Join(home, "config.toml")
+	if err := store.apply(home, dir, gateway, "assigned", "sample-key"); err != nil {
+		t.Fatal(err)
+	}
+	mustWrite(t, path, strings.Replace(read(t, path), "model = \"assigned\"\n", "", 1))
+	if model, err := store.matchingModel(home, dir, gateway, "sample-key"); model != "" || !errors.Is(err, invalidModel) {
+		t.Fatalf("missing model was reported ready: %q, %v", model, err)
+	}
+	if err := store.apply(home, dir, gateway, "updated-default", "sample-key"); err != nil {
+		t.Fatal(err)
+	}
+	if model, err := store.matchingModel(home, dir, gateway, "sample-key"); model != "updated-default" || err != nil {
+		t.Fatalf("model removal did not return to the device default: %q, %v", model, err)
+	}
+}
+
+func TestMatchingModelRejectsProviderAndAuthEdits(t *testing.T) {
+	store, home, dir := testStore(t), t.TempDir(), t.TempDir()
+	path := filepath.Join(home, "config.toml")
+	if err := store.apply(home, dir, gateway, "assigned", "sample-key"); err != nil {
+		t.Fatal(err)
+	}
+	managed := read(t, path)
+	for _, change := range [][2]string{
+		{`model_provider = "keydock-connect"`, `model_provider = "openai"`},
+		{gateway, "https://different.example.test/v1"},
+		{`args = ["--credential"]`, `args = ["--different"]`},
+	} {
+		edited := strings.Replace(managed, change[0], change[1], 1)
+		mustWrite(t, path, edited)
+		if model, err := store.matchingModel(home, dir, gateway, "sample-key"); model != "" || !errors.Is(err, conflict) {
+			t.Fatalf("changed provider was reported ready: %q, %v", model, err)
+		}
+		if err := store.apply(home, dir, gateway, "selected", "sample-key"); !errors.Is(err, conflict) {
+			t.Fatalf("changed provider accepted a new configuration: %v", err)
+		}
+		if got := read(t, path); got != edited {
+			t.Fatal("provider edit was overwritten")
+		}
+	}
+}
+
+func TestRestoreAfterCodexRemovesModel(t *testing.T) {
+	store, home, dir := testStore(t), t.TempDir(), t.TempDir()
+	path := filepath.Join(home, "config.toml")
+	mustWrite(t, path, "model = 'original'\r\nmodel_provider = 'openai'\r\n")
+	if err := store.apply(home, dir, gateway, "assigned", "sample-key"); err != nil {
+		t.Fatal(err)
+	}
+	live := strings.Replace(read(t, path), "model = \"assigned\"\r\n", "", 1)
+	mustWrite(t, path, live)
+	if err := store.restore(home, dir); err != nil {
+		t.Fatal(err)
+	}
+	if restored := read(t, path); !strings.HasPrefix(restored, "model = 'original'\r\nmodel_provider = 'openai'\r\n") {
+		t.Fatal("restore lost the original model")
+	}
+}
+
 func TestRelocatedCredentialHelperNeedsResync(t *testing.T) {
 	store, home, dir := testStore(t), t.TempDir(), t.TempDir()
 	if err := store.apply(home, dir, gateway, "model", "test-key"); err != nil {
@@ -366,5 +466,35 @@ func TestEditDuringPrepareCanBeRetried(t *testing.T) {
 	}
 	if got := read(t, path); got != latest {
 		t.Fatal("retry lost previous edit")
+	}
+}
+
+func TestModelEditDuringPrepareSurvivesRetry(t *testing.T) {
+	store, home, dir := testStore(t), t.TempDir(), t.TempDir()
+	path := filepath.Join(home, "config.toml")
+	if err := store.apply(home, dir, gateway, "assigned", "old-key"); err != nil {
+		t.Fatal(err)
+	}
+	newer := strings.Replace(read(t, path), `model = "assigned"`, `model = "newer"`, 1)
+	protect := store.seal
+	edited := false
+	store.seal = func(data []byte) ([]byte, error) {
+		if !edited {
+			edited = true
+			mustWrite(t, path, newer)
+		}
+		return protect(data)
+	}
+	if err := store.apply(home, dir, gateway, "replacement", "next-key"); !errors.Is(err, conflict) {
+		t.Fatalf("expected concurrent change detection: %v", err)
+	}
+	if !store.matches(home, dir, gateway, "newer", "old-key") || store.matches(home, dir, gateway, "newer", "next-key") {
+		t.Fatal("interrupted write changed the model or credentials")
+	}
+	if err := store.apply(home, dir, gateway, "replacement", "next-key"); err != nil {
+		t.Fatal(err)
+	}
+	if !store.matches(home, dir, gateway, "newer", "next-key") {
+		t.Fatal("retry lost the newer model selection")
 	}
 }

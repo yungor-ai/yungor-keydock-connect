@@ -90,7 +90,12 @@ func deviceTest(t *testing.T) (*Controller, *fixtureProxy) {
 			target = model
 			return nil
 		},
-		Matches:    func(_, _, _, model, key string) bool { return key == assigned.Key && target == model },
+		MatchingModel: func(_, _, _, key string) (string, error) {
+			if key != assigned.Key || target == "" {
+				return "", errors.New("没有匹配的本机配置")
+			}
+			return target, nil
+		},
 		Configured: func(string, string) bool { return target != "" }, Restore: func(string, string) error { target = ""; return nil },
 	}
 	stateDir := t.TempDir()
@@ -151,7 +156,8 @@ func TestPartialResultsAndRetry(t *testing.T) {
 	c, p := deviceTest(t)
 	c.ops.TestModel = func(context.Context, connect.Profile) error { return errors.New("网关无响应") }
 	seen := map[string]string{}
-	if c.Connect(context.Background(), address, enrollmentKey, func(v Check) { seen[v.Stage] = v.Status }) == nil || seen["model"] != "failed" || seen["proxy"] != "ok" || !c.State().Configured {
+	if c.Connect(context.Background(), address, enrollmentKey, func(v Check) { seen[v.Stage] = v.Status }) == nil ||
+		seen["codex"] != "ok" || seen["model"] != "failed" || seen["proxy"] != "ok" || !c.State().Configured {
 		t.Fatal("partial diagnostics hidden")
 	}
 	prev := c.snapshot()
@@ -404,7 +410,9 @@ func TestRecheckAccessUsesSavedDeviceWithoutChangingSetup(t *testing.T) {
 	modelCalls := 0
 	c.ops.TestModel = func(_ context.Context, p connect.Profile) error {
 		modelCalls++
-		if p != latest {
+		expected := latest
+		expected.Model = assigned.Model
+		if p != expected {
 			t.Fatal("model probe ignored the current authorization")
 		}
 		return nil
@@ -429,8 +437,7 @@ func TestRecheckAccessUsesSavedDeviceWithoutChangingSetup(t *testing.T) {
 	p.tested = ""
 	stages = nil
 	err = c.RecheckAccess(t.Context(), func(v Check) { stages = append(stages, v.Stage+":"+v.Status) })
-	want = []string{"device:running", "device:ok", "codex:running", "codex:failed", "model:skipped", "proxy:running", "proxy:ok"}
-	if err == nil || !reflect.DeepEqual(stages, want) || modelCalls != 0 || p.tested != latest.SubscriptionURL || c.snapshot() != before {
+	if err != nil || !reflect.DeepEqual(stages, want) || modelCalls != 1 || p.tested != latest.SubscriptionURL || c.snapshot() != before {
 		t.Fatalf("remote model change was not diagnosed independently: err=%v, stages=%v, model requests=%d", err, stages, modelCalls)
 	}
 }

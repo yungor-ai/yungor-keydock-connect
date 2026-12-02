@@ -10,11 +10,14 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/pelletier/go-toml/v2"
 )
 
 var conflict = errors.New("Codex 配置已被其他程序或用户修改，已保留当前配置及备份")
+var profileMismatch = errors.New("本机 Codex 配置与当前设备不一致，请点击「连接并测试」同步")
+var invalidModel = errors.New("本机 Codex 未配置有效的模型")
 
 type snapshot struct {
 	Present bool
@@ -71,6 +74,7 @@ type revision struct {
 	Digest                  string
 	Key                     string
 	BaseURL, Model, Command string
+	PreferredModel          bool `json:"PreferredModel,omitempty"`
 }
 
 type pending struct {
@@ -232,7 +236,18 @@ func (store storage) apply(home, dir, base, model, key string) error {
 		if err != nil {
 			return err
 		}
-		data, err := render(baseline.Data, base, model, exe)
+		rev := revision{BaseURL: base, Model: model, Key: key, Command: exe}
+		if s.Active != nil && strings.TrimRight(s.Active.BaseURL, "/") == strings.TrimRight(base, "/") {
+			live, err := parseSettings(cfg.Data)
+			if err != nil {
+				return conflict
+			}
+			model, _ := live["model"].(string)
+			if validValue(model) && (model != s.Active.Model || s.Active.PreferredModel) {
+				rev.Model, rev.PreferredModel = model, true
+			}
+		}
+		data, err := render(baseline.Data, rev.BaseURL, rev.Model, rev.Command)
 		if err != nil {
 			return err
 		}
@@ -241,7 +256,7 @@ func (store storage) apply(home, dir, base, model, key string) error {
 			mode = 0600
 		}
 		next := snapshot{true, data, mode}
-		rev := revision{Digest: next.digest(), Key: key, BaseURL: base, Model: model, Command: exe}
+		rev.Digest = next.digest()
 		if s.Active != nil && cfg.digest() == rev.Digest {
 			s.Active = &rev
 			s.Original = baseline
@@ -365,43 +380,60 @@ func (store storage) configured(home, dir string) bool {
 	return err == nil && selected
 }
 
-// Matches reports whether the current imported profile can use the live provider
-// and credential helper, even if Codex has recorded new unrelated settings.
+// Matches reports whether the live configuration can use the given profile and model.
 func Matches(home, stateDir, baseURL, model, key string) bool {
 	return system(stateDir).matches(home, stateDir, baseURL, model, key)
 }
 
 func (store storage) matches(home, dir, base, model, key string) bool {
+	live, err := store.matchingModel(home, dir, base, key)
+	return err == nil && live == model
+}
+
+// MatchingModel returns the live model when the KeyDock provider and credential helper match the profile.
+func MatchingModel(home, stateDir, baseURL, key string) (string, error) {
+	return system(stateDir).matchingModel(home, stateDir, baseURL, key)
+}
+
+func (store storage) matchingModel(home, dir, base, key string) (string, error) {
 	home, err := resolveHome(home)
-	if err != nil || key == "" {
-		return false
+	if err != nil {
+		return "", err
 	}
+	if key == "" {
+		return "", profileMismatch
+	}
+	// A status check on a fresh install must not create state files.
 	if _, err := os.Stat(filepath.Join(dir, stateName)); err != nil {
-		return false
+		return "", profileMismatch
 	}
 	executable, err := store.executable()
 	if err != nil {
-		return false
+		return "", err
 	}
-	match := false
+	var model string
 	err = underLock(dir, func() error {
 		s, err := store.load(dir, home)
-		if err != nil || s == nil || s.Active == nil {
+		if err != nil {
 			return err
 		}
-		active := s.Active
-		if active.Key != key || active.BaseURL != base || active.Model != model || active.Command != executable {
-			return nil
+		if s == nil || s.Active == nil || s.Active.Key != key || s.Active.BaseURL != base || s.Active.Command != executable {
+			return profileMismatch
 		}
 		cfg, err := readSnapshot(filepath.Join(home, "config.toml"))
-		if err != nil || !cfg.Present {
+		if err != nil {
 			return err
 		}
-		// The same three-way guard also checks provider selection, URL, auth
-		// command, and other managed settings in the live config.
-		_, err = s.unconfigured(cfg)
-		match = err == nil
-		return err
+		live, err := s.managedSettings(cfg)
+		if err != nil {
+			return err
+		}
+		value, _ := live["model"].(string)
+		if !validValue(value) {
+			return invalidModel
+		}
+		model = value
+		return nil
 	})
-	return err == nil && match
+	return model, err
 }
