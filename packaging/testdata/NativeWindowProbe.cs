@@ -119,6 +119,15 @@ public static class KeyDockWindowProbe {
         var s=new StringBuilder(8192);IntPtr result;
         return h!=IntPtr.Zero && ReadText(h,13,(IntPtr)s.Capacity,s,TimedFlags,750,out result)!=IntPtr.Zero?s.ToString():"";
     }
+    private static string ComboItem(IntPtr h,int index){
+        const uint getText=0x0148,getLength=0x0149;
+        IntPtr result;
+        if(Send(h,getLength,(IntPtr)index,IntPtr.Zero,TimedFlags,750,out result)==IntPtr.Zero)return "";
+        long length=result.ToInt64();
+        if(length<0 || length>8191)return "";
+        var text=new StringBuilder((int)length+1);
+        return ReadText(h,getText,(IntPtr)index,text,TimedFlags,750,out result)!=IntPtr.Zero && result.ToInt64()>=0?text.ToString():"";
+    }
     private static string Caption(IntPtr h){var s=new StringBuilder(300);GetWindowText(h,s,s.Capacity);return s.ToString();}
     public static IntPtr Window(int process,string cls,string caption){
         IntPtr found=IntPtr.Zero;
@@ -132,7 +141,8 @@ public static class KeyDockWindowProbe {
         EnumChildWindows(parent,(h,a)=>{var cls=Class(h).ToLowerInvariant();var style=GetStyle(h,-16);
             bool editable=cls=="edit";
             bool hits=(kind=="button" || kind=="any-button") ? cls=="button" && Text(h)==caption && (kind=="any-button" || IsWindowEnabled(h))
-                : kind=="combo" ? cls=="combobox" && IsWindowVisible(h) && IsWindowEnabled(h)
+                : kind=="proxy-mode" ? cls=="combobox" && IsWindowVisible(h) && IsWindowEnabled(h) &&
+                    ComboItem(h,0)=="系统代理" && ComboItem(h,1)=="TUN（虚拟网卡）"
                 : kind=="server" ? editable && (style & 36)==0
                 : kind=="key" ? editable && (style & 32)!=0
                 : cls=="static" && IsWindowVisible(h) &&
@@ -228,7 +238,7 @@ public static class KeyDockWindowProbe {
     }
     public static void Enter(IntPtr h,string v){IntPtr result;if(h==IntPtr.Zero||WriteText(h,12,IntPtr.Zero,v,TimedFlags,2500,out result)==IntPtr.Zero||result==IntPtr.Zero)throw new Exception("Native edit control did not accept input");}
     public static void SelectMode(IntPtr window,int index){
-        var combo=Child(window,"combo",null);
+        var combo=Child(window,"proxy-mode",null);
         IntPtr result;
         if(combo==IntPtr.Zero || Send(combo,0x014E,(IntPtr)index,IntPtr.Zero,TimedFlags,2500,out result)==IntPtr.Zero || result.ToInt64()!=index)
             throw new Exception("Native proxy mode selector did not accept the selection");

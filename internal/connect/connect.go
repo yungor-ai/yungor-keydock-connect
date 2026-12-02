@@ -85,17 +85,23 @@ func (e connectionError) Unwrap() error { return e.cause }
 // Copy the supplied client so redirect policy cannot transfer a credential to
 // another origin or resend it at a different path on the same origin.
 func (c Client) post(ctx context.Context, destination *url.URL, key string, body []byte) (*http.Response, error) {
+	return c.request(ctx, http.MethodPost, destination, key, bytes.NewReader(body))
+}
+
+func (c Client) request(ctx context.Context, method string, destination *url.URL, key string, body io.Reader) (*http.Response, error) {
 	client := http.Client{}
 	if c.HTTP != nil {
 		client = *c.HTTP
 	}
 	client.Jar = nil
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, destination.String(), bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, method, destination.String(), body)
 	if err != nil {
 		return nil, errors.New("无法构建服务请求")
 	}
-	req.Header.Set("Content-Type", "application/json")
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
 	req.Header.Set("Authorization", "Bearer "+key)
 	resp, err := client.Do(req)
 	if err != nil {

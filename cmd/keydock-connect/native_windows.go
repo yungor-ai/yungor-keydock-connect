@@ -30,6 +30,13 @@ type nativeWindow struct {
 	device                        *walk.Label
 	message                       *walk.TextLabel
 	connectionNotice              *walk.TextLabel
+	modelControls                 *walk.Composite
+	modelSummary, modelNotice     *walk.TextLabel
+	modelChoices                  *walk.ComboBox
+	saveModel, reloadModels       *walk.PushButton
+	shownModels                   []string
+	lifetime                      context.Context
+	modelListCancel               context.CancelFunc
 	proxyHint, tunHint            *walk.TextLabel
 	subscriptionHint              *walk.TextLabel
 	proxyNotice                   *walk.TextLabel
@@ -122,6 +129,8 @@ func runWindow(dir string, controller *desktop.Controller) error {
 	ui.fitWindowToMonitor()
 	enteredLoop = true
 	lifetime, stopBackground := context.WithCancel(context.Background())
+	ui.lifetime = lifetime
+	ui.refreshModelOptions()
 	go controller.RefreshSubscriptions(lifetime, func() {
 		if lifetime.Err() != nil {
 			return
@@ -260,6 +269,7 @@ func (ui *nativeWindow) show() {
 }
 
 func (ui *nativeWindow) refresh() {
+	previous := ui.state
 	ui.state = ui.controller.State()
 	device := "尚未接入设备"
 	switch {
@@ -271,6 +281,7 @@ func (ui *nativeWindow) refresh() {
 		device = "已接入设备"
 	}
 	ui.device.SetText(device)
+	ui.renderModelChoices(previous)
 	ui.enable()
 }
 
@@ -296,6 +307,7 @@ func (ui *nativeWindow) enable() {
 	ui.timeSettings.SetEnabled(idle)
 	ui.downloads.SetEnabled(idle)
 	ui.checkUpdates.SetEnabled(idle)
+	ui.enableModelControls()
 	ui.renderProxy()
 	ui.renderNetworkAction()
 }
@@ -356,6 +368,7 @@ func (ui *nativeWindow) resetAccessChecks() {
 		delete(ui.results, stage.id)
 	}
 	ui.setNotice(ui.accessNotice, "", ui.colors.muted)
+	ui.setNotice(ui.modelNotice, "", ui.colors.muted)
 	ui.renderChecks()
 }
 
@@ -371,8 +384,17 @@ func (ui *nativeWindow) recheckAccess() {
 		return
 	}
 	ui.resetAccessChecks()
-	ui.runAction(ui.accessNotice, "正在检查设备接入…", "设备接入检查已完成。", func(ctx context.Context) error {
+	ui.runTask(ui.accessNotice, "正在检查设备接入…", func(ctx context.Context) error {
 		return ui.controller.RecheckAccess(ctx, ui.reportAccessCheck)
+	}, func(err error) {
+		if err != nil {
+			ui.setNotice(ui.accessNotice, err.Error(), ui.colors.danger)
+		} else {
+			ui.setNotice(ui.accessNotice, "设备接入检查已完成。", ui.colors.success)
+		}
+		if ui.results["device"].Status == "ok" {
+			ui.refreshModelOptions()
+		}
 	})
 }
 
@@ -402,6 +424,9 @@ func (ui *nativeWindow) startConnect() {
 		default:
 			ui.setNotice(ui.connectionNotice, err.Error(), ui.colors.danger)
 		}
+		if ui.results["device"].Status == "ok" {
+			ui.refreshModelOptions()
+		}
 	})
 }
 
@@ -424,6 +449,7 @@ func (ui *nativeWindow) restoreCodex() {
 		delete(ui.results, "codex")
 		delete(ui.results, "model")
 		ui.renderChecks()
+		ui.setNotice(ui.modelNotice, "", ui.colors.muted)
 		ui.setNotice(ui.connectionNotice, "已恢复原 Codex 配置，再次使用时请连接并测试。", ui.colors.muted)
 		ui.setMessage("已恢复原 Codex 配置", ui.colors.success)
 	})
@@ -495,6 +521,10 @@ func (ui *nativeWindow) quit() {
 		return
 	}
 	ui.quitting = true
+	if ui.modelListCancel != nil {
+		ui.modelListCancel()
+		ui.modelListCancel = nil
+	}
 	ui.key.SetText("")
 	ui.enable()
 	ui.setMessage("正在结束操作并恢复系统代理…", ui.colors.accent)

@@ -3,6 +3,7 @@
 package codex
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -12,6 +13,7 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
+	"io"
 	"math/big"
 	"net"
 	"net/http"
@@ -47,6 +49,11 @@ func TestInstalledCodexWithLocalGateway(t *testing.T) {
 		}
 		if r.Header.Get("Authorization") != "Bearer "+secret {
 			http.Error(w, "missing expected synthetic auth", 401)
+			return
+		}
+		body, err := io.ReadAll(r.Body)
+		if err != nil || !bytes.Contains(body, []byte("--imagegen generate")) || !bytes.Contains(body, []byte("--imagegen edit")) {
+			http.Error(w, "Codex omitted the configured image CLI instructions", http.StatusUnprocessableEntity)
 			return
 		}
 		requests.Add(1)

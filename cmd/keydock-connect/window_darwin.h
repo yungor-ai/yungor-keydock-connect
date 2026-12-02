@@ -6,7 +6,9 @@ enum {
     KD_PROXY,
     KD_RESTORE,
     KD_EXPORT,
-    KD_RECHECK_ACCESS
+    KD_RECHECK_ACCESS,
+    KD_REFRESH_MODELS,
+    KD_SELECT_MODEL
 };
 
 enum {
@@ -27,9 +29,11 @@ enum {
 void kdRunWindow(void);
 void kdShowError(const char *message);
 void kdReopenWindow(void);
-void kdSetState(const char *server, const char *device, const char *model,
-                int paired, int restorable, int subscription, int proxyMode,
+void kdSetState(const char *server, const char *device, const char *activeModel,
+                const char *assignedModel, const char *modelOptions, const char *modelOptionsError,
+                unsigned long long modelEnrollment, int paired, int restorable, int subscription, int proxyMode,
                 const char *updatedAt, int refreshFailed);
+void kdChangeModelRefreshes(int change);
 void kdSetCheck(int row, const char *status, const char *message, const char *hint);
 void kdSetProxyApprovalProgress(int waiting);
 void kdFinishOperation(const char *message, int failed);

@@ -34,6 +34,7 @@ contents="$app/Contents"
 binary="$contents/MacOS/KeyDockConnect"
 resources="$contents/Resources"
 core="$contents/Helpers/mihomo"
+uv="$contents/Helpers/uv"
 plist="$contents/Info.plist"
 daemon_plist="$contents/Library/LaunchDaemons/ai.yungor.keydock-connect.tun.plist"
 mkdir -p "$contents/MacOS" "$contents/Helpers" "$(dirname "$daemon_plist")" "$resources"
@@ -44,6 +45,8 @@ export CGO_CFLAGS="${CGO_CFLAGS:--O2 -g} -mmacosx-version-min=$MACOSX_DEPLOYMENT
 # package-core.py checks the SHA-256 of the official archive and its executable.
 python3 scripts/package-core.py --platform macos-arm64 "$resources"
 mv -- "$resources/core/mihomo" "$core"
+mv -- "$resources/runtime/uv" "$uv"
+rmdir "$resources/runtime"
 ln -s ../../Helpers/mihomo "$resources/core/mihomo"
 codesign --verify --strict "$core"
 
@@ -60,6 +63,9 @@ if [[ -n "$identity" ]]; then
     signed_core_hash=$(shasum -a 256 "$core")
     linker_flags+=" -X github.com/yungor-ai/yungor-keydock-connect/internal/proxy.coreDigest=${signed_core_hash%% *}"
 fi
+codesign --force "${app_signing_options[@]}" --identifier ai.yungor.keydock-connect.uv "$uv"
+codesign --verify --strict "$uv"
+"$uv" --version
 GOOS=darwin GOARCH=arm64 CGO_ENABLED=1 go build -trimpath -ldflags="$linker_flags" -o "$binary" ./cmd/keydock-connect
 
 cp packaging/macos-info.plist "$plist"
@@ -80,7 +86,7 @@ for size in 16 32 128 256 512; do
 done
 iconutil --convert icns --output "$resources/KeyDock.icns" "$iconset"
 
-for executable in "$binary" "$core"; do
+for executable in "$binary" "$core" "$uv"; do
     if [[ "$(lipo -archs "$executable")" != arm64 ]]; then
         echo "Expected a native arm64 executable at $executable." >&2
         exit 1

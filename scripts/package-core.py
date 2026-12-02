@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Add the pinned proxy core, offline routing data and sources to a bundle."""
+"""Add verified proxy, routing and image runtime assets to a desktop bundle."""
 import argparse
 import gzip
 import hashlib
@@ -31,6 +31,19 @@ WINDOWS_ASSET = (f"https://github.com/MetaCubeX/mihomo/releases/download/{CORE_T
                  "cd6738d4648cc1a5f48049a1343b697ab510889d648f045c5c780fc1ab443a79")
 MACOS_ASSET = (f"https://github.com/MetaCubeX/mihomo/releases/download/{CORE_TAG}/mihomo-darwin-arm64-{CORE_TAG}.gz",
                "1a7a20eca63fbbaec90137717465bfde488d0db2a3a79b8fadebf9b2545b6e4c")
+
+UV_VERSION = "0.13.12"
+UV_RELEASE = f"https://github.com/astral-sh/uv/releases/download/{UV_VERSION}"
+UV_SOURCE = f"https://raw.githubusercontent.com/astral-sh/uv/{UV_VERSION}"
+# Archive digests come from the corresponding .sha256 files in the official release.
+UV_ARCHIVES = {
+    "macos-arm64": ("uv-aarch64-apple-darwin.tar.gz", "d905e1a64548255c3ed1235fc933e5f7d0d5b7351d2b458c715d47577fe1412c"),
+    "windows-x64": ("uv-x86_64-pc-windows-msvc.zip", "12c4aa5774d2924cbc8b9b7a6b351951f9dfc5d7f11995742ed558434114bd1d"),
+}
+UV_LICENSES = {
+    "LICENSE-APACHE": (UV_SOURCE + "/LICENSE-APACHE", "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"),
+    "LICENSE-MIT": (UV_SOURCE + "/LICENSE-MIT", "860e3d7a86b84e6a7012c7a635fc64df475cebc6cce34dfeb73a5982ec58176c"),
+}
 
 def digest(path):
     checksum = hashlib.sha256()
@@ -162,6 +175,20 @@ def unpack_core(assets, directory, macos):
         executable.chmod(0o755)
 
 
+def unpack_uv(archive_path, directory, macos):
+    directory.mkdir()
+    if macos:
+        executable = directory / "uv"
+        with tarfile.open(archive_path) as archive, executable.open("wb") as dest:
+            with archive.extractfile("uv-aarch64-apple-darwin/uv") as src:
+                shutil.copyfileobj(src, dest)
+        executable.chmod(0o755)
+    else:
+        with zipfile.ZipFile(archive_path) as archive, (directory / "uv.exe").open("wb") as dest:
+            with archive.open("uv.exe") as src:
+                shutil.copyfileobj(src, dest)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("bundle", type=Path, nargs="?", default=Path("dist/app"))
@@ -170,7 +197,11 @@ def main():
     args = parser.parse_args()
     macos = args.platform == "macos-arm64"
     platform_assets = {"core-macos-arm64.gz": MACOS_ASSET} if macos else {"core.zip": WINDOWS_ASSET}
-    asset_sources = {**platform_assets, **COMMON_ASSETS}
+    uv_archive, uv_digest = UV_ARCHIVES[args.platform]
+    asset_sources = {
+        **platform_assets, **COMMON_ASSETS, **UV_LICENSES,
+        uv_archive: (f"{UV_RELEASE}/{uv_archive}", uv_digest),
+    }
     args.bundle.mkdir(parents=True, exist_ok=True)
     assets = {name: fetch(args.cache_dir, name, *source) for name, source in asset_sources.items()}
     with tempfile.TemporaryDirectory(dir=args.bundle) as directory:
@@ -178,10 +209,15 @@ def main():
         core = stage / "core"
         core.mkdir()
         unpack_core(assets, core, macos)
+        unpack_uv(assets[uv_archive], stage / "runtime", macos)
         for name in ("GeoSite.dat", "geoip.metadb"):
             shutil.copyfile(assets[name], core / name)
         licenses = stage / "licenses"
         go_notices(licenses, args.platform)
+        uv_licenses = licenses / "uv"
+        uv_licenses.mkdir()
+        for name in UV_LICENSES:
+            shutil.copyfile(assets[name], uv_licenses / name)
         for project, archive, prefix in (
             ("mihomo", "mihomo-source.tar.gz", "mihomo-" + CORE_COMMIT),
             ("meta-rules-dat", "meta-rules-source.tar.gz", "meta-rules-dat-" + GEO_SOURCE),
@@ -193,7 +229,8 @@ def main():
             f"Mihomo {CORE_TAG}, GPL-3.0. Bundled corresponding source: mihomo/source.tar.gz.\n"
             f"Offline GEO data from MetaCubeX/meta-rules-dat release commit {GEO_DATA}.\n"
             "See meta-rules-dat/README.md for upstream datasets, credits and sources.\n"
-            "The bundled build instructions, license and scripts are in meta-rules-dat/source.tar.gz.\n\n"
+            "The bundled build instructions, license and scripts are in meta-rules-dat/source.tar.gz.\n"
+            f"uv {UV_VERSION}, Astral Software Inc., Apache-2.0 OR MIT. See uv/LICENSE-APACHE and uv/LICENSE-MIT.\n\n"
             + "".join(f"{checksum}  {name}\n{url}\n" for name, (url, checksum) in asset_sources.items()),
             encoding="utf-8")
         for file in sorted(stage.rglob("*")):

@@ -346,6 +346,55 @@ func TestMissingLocalModelFollowsDefault(t *testing.T) {
 	}
 }
 
+func TestSetModelChangesOnlySelectionAndPreservesOriginalConfig(t *testing.T) {
+	store, home, dir := testStore(t), t.TempDir(), t.TempDir()
+	path := filepath.Join(home, "config.toml")
+	const original = "\ufeff# initial config\r\n'model' = 'original' # selection\r\nmodel_provider = 'openai'\r\n"
+	mustWrite(t, path, original)
+	if err := store.apply(home, dir, gateway, "assigned", "sample-key"); err != nil {
+		t.Fatal(err)
+	}
+	const extra = "\r\n[projects.'new']\r\ntrust_level = 'trusted'\r\n"
+	live := strings.Replace(read(t, path), `name = "KeyDock"`, `name = 'KeyDock' # preserve layout`, 1) + extra
+	mustWrite(t, path, live)
+	if err := store.setModel(home, dir, gateway, "preferred", "sample-key"); err != nil {
+		t.Fatal(err)
+	}
+	if want := strings.Replace(live, `'model' = "assigned"`, `'model' = "preferred"`, 1); read(t, path) != want {
+		t.Fatal("model selection rewrote unrelated config bytes")
+	}
+	if err := store.restore(home, dir); err != nil {
+		t.Fatal(err)
+	}
+	if restored := read(t, path); !strings.Contains(restored, original) || !strings.Contains(restored, extra) {
+		t.Fatal("restore lost the original config or later project trust")
+	}
+}
+
+func TestSetModelKeepsExplicitChoiceOfCurrentDefault(t *testing.T) {
+	store, home, dir := testStore(t), t.TempDir(), t.TempDir()
+	path := filepath.Join(home, "config.toml")
+	if err := store.setModel(home, dir, gateway, "assigned", "sample-key"); !errors.Is(err, profileMismatch) {
+		t.Fatalf("unenrolled selector returned %v", err)
+	}
+	if err := store.apply(home, dir, gateway, "assigned", "sample-key"); err != nil {
+		t.Fatal(err)
+	}
+	before := read(t, path)
+	if err := store.setModel(home, dir, gateway, "assigned", "sample-key"); err != nil {
+		t.Fatal(err)
+	}
+	if read(t, path) != before {
+		t.Fatal("choosing the active model rewrote the config")
+	}
+	if err := store.apply(home, dir, gateway, "new-default", "rotated-key"); err != nil {
+		t.Fatal(err)
+	}
+	if !store.matches(home, dir, gateway, "assigned", "rotated-key") {
+		t.Fatal("reconnecting lost the explicit choice")
+	}
+}
+
 func TestMatchingModelRejectsProviderAndAuthEdits(t *testing.T) {
 	store, home, dir := testStore(t), t.TempDir(), t.TempDir()
 	path := filepath.Join(home, "config.toml")
@@ -353,6 +402,12 @@ func TestMatchingModelRejectsProviderAndAuthEdits(t *testing.T) {
 		t.Fatal(err)
 	}
 	managed := read(t, path)
+	if err := store.setModel(home, dir, gateway, "selected", "other-key"); !errors.Is(err, profileMismatch) {
+		t.Fatalf("selector accepted the wrong device key: %v", err)
+	}
+	if err := store.setModel(home, dir, "https://different.example.test/v1", "selected", "sample-key"); !errors.Is(err, profileMismatch) {
+		t.Fatalf("selector accepted the wrong gateway: %v", err)
+	}
 	for _, change := range [][2]string{
 		{`model_provider = "keydock-connect"`, `model_provider = "openai"`},
 		{gateway, "https://different.example.test/v1"},
@@ -365,6 +420,9 @@ func TestMatchingModelRejectsProviderAndAuthEdits(t *testing.T) {
 		}
 		if err := store.apply(home, dir, gateway, "selected", "sample-key"); !errors.Is(err, conflict) {
 			t.Fatalf("changed provider accepted a new configuration: %v", err)
+		}
+		if err := store.setModel(home, dir, gateway, "selected", "sample-key"); !errors.Is(err, conflict) {
+			t.Fatalf("selector accepted a changed provider: %v", err)
 		}
 		if got := read(t, path); got != edited {
 			t.Fatal("provider edit was overwritten")
@@ -397,6 +455,9 @@ func TestRelocatedCredentialHelperNeedsResync(t *testing.T) {
 	store.executable = func() (string, error) { return filepath.Join(home, "Moved KeyDock Connect"), nil }
 	if store.matches(home, dir, gateway, "model", "test-key") || !store.configured(home, dir) {
 		t.Fatal("moving the helper should require resync while keeping restore available")
+	}
+	if err := store.setModel(home, dir, gateway, "selected", "test-key"); !errors.Is(err, profileMismatch) {
+		t.Fatalf("selector accepted a different helper: %v", err)
 	}
 	if err := store.apply(home, dir, gateway, "model", "test-key"); err != nil {
 		t.Fatal(err)

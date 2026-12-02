@@ -3,9 +3,11 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"runtime"
 	"time"
@@ -13,6 +15,7 @@ import (
 	"github.com/yungor-ai/yungor-keydock-connect/internal/codex"
 	"github.com/yungor-ai/yungor-keydock-connect/internal/desktop"
 	"github.com/yungor-ai/yungor-keydock-connect/internal/diagnostics"
+	"github.com/yungor-ai/yungor-keydock-connect/internal/imagegen"
 	"github.com/yungor-ai/yungor-keydock-connect/internal/proxy"
 )
 
@@ -46,6 +49,27 @@ func run(args []string) error {
 		_, err = fmt.Fprintln(os.Stdout, key)
 		return err
 	}
+	home := os.Getenv("CODEX_HOME")
+	if home == "" {
+		user, err := os.UserHomeDir()
+		if err != nil {
+			return err
+		}
+		home = filepath.Join(user, ".codex")
+	}
+	if len(args) > 0 && args[0] == "--imagegen" {
+		base, key, err := codex.ImageProfile(home, stateDir)
+		if err != nil {
+			return err
+		}
+		exe, err := os.Executable()
+		if err != nil {
+			return err
+		}
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+		defer stop()
+		return imagegen.Run(ctx, home, stateDir, exe, base, key, args[1:])
+	}
 	uninstall := len(args) == 1 && args[0] == "--prepare-uninstall"
 	if len(args) > 0 && !uninstall {
 		return errors.New("未知启动参数")
@@ -77,14 +101,6 @@ func run(args []string) error {
 			return errors.New("请先退出 KeyDock Connect")
 		}
 		return reopenWindow(stateDir)
-	}
-	home := os.Getenv("CODEX_HOME")
-	if home == "" {
-		user, err := os.UserHomeDir()
-		if err != nil {
-			return err
-		}
-		home = filepath.Join(user, ".codex")
 	}
 	exe, err := os.Executable()
 	if err != nil {

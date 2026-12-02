@@ -41,6 +41,9 @@ if (Test-Path $included) {
 
 $version = (Get-Content -Raw -LiteralPath 'VERSION').Trim()
 if ($version -notmatch '^\d+\.\d+\.\d+$') { throw "Invalid installer version in VERSION." }
+# Both packages take their complete payload from dist/app.
+& 'dist/app/runtime/uv.exe' --version
+if ($LASTEXITCODE -ne 0) { throw 'The bundled image runtime could not start.' }
 Copy-Item -LiteralPath 'README.md' -Destination 'dist/app/README.md' -Force
 & $compiler "/DAppVersion=$version" 'packaging/keydock-connect.iss'
 if ($LASTEXITCODE -ne 0) { throw "Inno Setup failed with exit code $LASTEXITCODE." }
@@ -48,6 +51,15 @@ $installer = Get-Item 'dist/installer/KeyDockConnect-Setup-windows-x64.exe'
 $portablePath = Join-Path $installer.DirectoryName 'KeyDockConnect-windows-x64.zip'
 Compress-Archive -Path 'dist/app/*' -DestinationPath $portablePath -CompressionLevel Optimal -Force
 $portable = Get-Item -LiteralPath $portablePath
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+$archive = [IO.Compression.ZipFile]::OpenRead($portable.FullName)
+try {
+    if ('runtime/uv.exe' -notin ($archive.Entries | ForEach-Object { $_.FullName.Replace('\', '/') })) {
+        throw 'The portable package is missing runtime/uv.exe.'
+    }
+} finally {
+    $archive.Dispose()
+}
 [string[]]$checksums = foreach ($asset in @($installer, $portable)) {
     $digest = (Get-FileHash -LiteralPath $asset.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
     "$digest  $($asset.Name)"

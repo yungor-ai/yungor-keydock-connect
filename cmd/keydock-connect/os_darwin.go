@@ -12,6 +12,7 @@ import "C"
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -68,6 +69,7 @@ type macWindow struct {
 	actionLifetime context.Context
 	stopActions    context.CancelFunc
 	actions        sync.WaitGroup
+	stateUpdate    sync.Mutex
 	update         macUpdate
 }
 
@@ -78,27 +80,51 @@ var window *macWindow
 func runWindow(_ string, controller *desktop.Controller) error {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	window = &macWindow{controller: controller, lifetime: ctx, stop: cancel}
+	current := &macWindow{controller: controller, lifetime: ctx, stop: cancel}
+	window = current
 	kdMacResumeActions()
-	go controller.RefreshSubscriptions(ctx, func() { publishMacState(controller.State(), false) })
+	go controller.RefreshSubscriptions(ctx, func() { current.publishState(false) })
 	C.kdRunWindow()
 	return controller.Close()
 }
 
-func publishMacState(state desktop.State, initial bool) {
+func (current *macWindow) publishState(initial bool) desktop.State {
+	// Fetch and queue one snapshot at a time so an async refresh cannot paint
+	// an older selection after a newer local save or enrollment.
+	current.stateUpdate.Lock()
+	defer current.stateUpdate.Unlock()
+	state := current.controller.State()
 	var server *C.char
 	if initial {
 		server = C.CString(state.ServerURL)
 		defer C.free(unsafe.Pointer(server))
 	}
 	device := C.CString(state.Device)
-	model := C.CString(state.Model)
+	active := ""
+	if state.Configured {
+		active = state.Model
+	}
+	activeModel := C.CString(active)
+	assignedModel := C.CString(state.AssignedModel)
+	options, _ := json.Marshal(state.ModelOptions)
+	modelOptions := C.CString(string(options))
+	modelOptionsError := C.CString(state.ModelOptionsError)
 	updatedAt := C.CString(formatMacSubscriptionTime(state.SubscriptionUpdatedAt))
 	defer C.free(unsafe.Pointer(device))
-	defer C.free(unsafe.Pointer(model))
+	defer C.free(unsafe.Pointer(activeModel))
+	defer C.free(unsafe.Pointer(assignedModel))
+	defer C.free(unsafe.Pointer(modelOptions))
+	defer C.free(unsafe.Pointer(modelOptionsError))
 	defer C.free(unsafe.Pointer(updatedAt))
-	C.kdSetState(server, device, model, cFlag(state.Paired),
+	C.kdSetState(server, device, activeModel, assignedModel, modelOptions, modelOptionsError, C.ulonglong(state.ModelEnrollment), cFlag(state.Paired),
 		cFlag(state.Restorable), cFlag(state.Subscription), cProxyMode(state.ProxyMode), updatedAt, cFlag(state.SubscriptionRefreshFailed))
+	return state
+}
+
+func (current *macWindow) refreshModels(ctx context.Context) {
+	defer C.kdChangeModelRefreshes(-1)
+	_ = current.controller.RefreshModels(ctx)
+	current.publishState(false)
 }
 
 func cProxyMode(mode proxy.Mode) C.int {
@@ -156,7 +182,16 @@ func publishMacCheck(check desktop.Check) {
 //export kdMacReady
 func kdMacReady() {
 	current := window
-	go func() { publishMacState(current.controller.State(), true) }()
+	ctx := current.actionLifetime
+	current.actions.Add(1)
+	go func() {
+		defer current.actions.Done()
+		state := current.publishState(true)
+		if state.Paired {
+			C.kdChangeModelRefreshes(1)
+			current.refreshModels(ctx)
+		}
+	}()
 	go current.controller.WatchNetwork(current.lifetime, publishMacCheck)
 }
 
@@ -176,25 +211,48 @@ func kdMacAction(action C.int, first, second *C.char) {
 	current.actions.Add(1)
 	go func() {
 		defer current.actions.Done()
+		controller := current.controller
+		if action == C.KD_REFRESH_MODELS {
+			current.refreshModels(ctx)
+			return
+		}
 		if ctx.Err() != nil {
 			return
 		}
-		controller := current.controller
 		var err error
 		var message string
 		var deviceFailure string
-		switch action {
-		case C.KD_CONNECT:
-			err = controller.Connect(ctx, firstValue, secondValue, func(check desktop.Check) {
-				if check.Stage == "device" && check.Status == "failed" {
+		var deviceAuthorized bool
+		publishAccessCheck := func(check desktop.Check) {
+			if check.Stage == "device" {
+				deviceAuthorized = check.Status == "ok"
+				if check.Status == "failed" {
 					deviceFailure = check.Message
 				}
-				publishMacCheck(check)
-			})
+			}
+			publishMacCheck(check)
+		}
+		switch action {
+		case C.KD_CONNECT:
+			err = controller.Connect(ctx, firstValue, secondValue, publishAccessCheck)
 			message = "连接检查已完成，可在下方查看分项结果。"
 		case C.KD_RECHECK_ACCESS:
-			err = controller.RecheckAccess(ctx, publishMacCheck)
+			err = controller.RecheckAccess(ctx, publishAccessCheck)
 			message = "设备接入检查已完成。"
+		case C.KD_SELECT_MODEL:
+			previous := controller.State()
+			publishMacCheck(desktop.Check{Stage: "codex", Status: "running", Message: "正在保存本机默认模型…"})
+			err = controller.SelectModel(ctx, firstValue)
+			if err == nil {
+				publishMacCheck(desktop.Check{Stage: "codex", Status: "ok", Message: "已保存本机默认模型：" + firstValue})
+				message = "已保存本机默认模型。"
+				if !previous.Configured || previous.Model != firstValue {
+					publishMacCheck(desktop.Check{Stage: "model", Status: "pending", Message: "点击「重新检查接入」测试当前模型"})
+					message = "已保存。可点击「重新检查接入」测试模型。"
+				}
+			} else {
+				publishMacCheck(desktop.Check{Stage: "codex", Status: "failed", Message: err.Error()})
+			}
 		case C.KD_PROXY:
 			enable := firstValue == "on"
 			mode := proxy.Mode(secondValue)
@@ -219,8 +277,15 @@ func kdMacAction(action C.int, first, second *C.char) {
 				}
 			}
 		}
-		publishMacState(controller.State(), false)
+		state := current.publishState(false)
+		refreshModels := deviceAuthorized && state.Paired && ctx.Err() == nil
+		if refreshModels {
+			C.kdChangeModelRefreshes(1)
+		}
 		finishMacOperation(message, err != nil)
+		if refreshModels {
+			current.refreshModels(ctx)
+		}
 	}()
 }
 
@@ -281,7 +346,7 @@ func kdMacQuit(applyUpdate C.int) {
 			message := C.CString(err.Error())
 			defer C.free(unsafe.Pointer(message))
 			C.kdFinishTermination(message)
-			publishMacState(current.controller.State(), false)
+			current.publishState(false)
 			return
 		}
 		current.stop()

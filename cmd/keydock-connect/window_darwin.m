@@ -16,6 +16,19 @@ static NSString *const reopenNotification = @"ai.yungor.keydock-connect.reopen";
 @property NSTextField *device;
 @property NSTextField *pairingStatus;
 @property NSTextField *connectionNotice;
+@property NSStackView *modelControls;
+@property NSPopUpButton *modelPicker;
+@property NSButton *refreshModelsButton;
+@property NSButton *saveModelButton;
+@property NSTextField *modelDetails;
+@property NSTextField *modelNotice;
+@property NSString *assignedModel;
+@property NSString *activeModel;
+@property NSString *pendingModel;
+@property NSArray<NSString *> *modelOptions;
+@property NSString *modelOptionsError;
+@property unsigned long long modelEnrollment;
+@property NSInteger modelRefreshes;
 @property NSTextField *proxyTitle;
 @property NSTextField *proxyStatus;
 @property NSTextField *proxyUpdated;
@@ -291,8 +304,6 @@ static NSGridView *checkGrid(NSArray<NSArray<NSView *> *> *checks, NSUInteger st
     form.distribution = NSStackViewDistributionFill;
     form.alignment = NSLayoutAttributeBottom;
     [serverField.widthAnchor constraintEqualToAnchor:keyField.widthAnchor].active = YES;
-    self.server.nextKeyView = self.deviceKey;
-    self.deviceKey.nextKeyView = self.connectButton;
     self.softwareButton = [self button:@"软件下载" action:@selector(openSoftware:)];
     self.softwareButton.toolTip = @"在浏览器打开此服务器的软件下载页面";
     self.softwareButton.accessibilityIdentifier = @"keydock.software";
@@ -303,7 +314,8 @@ static NSGridView *checkGrid(NSArray<NSArray<NSView *> *> *checks, NSUInteger st
     self.connectionNotice = wrappedLabel(@"", 13, secondary);
     self.connectionNotice.accessibilityIdentifier = @"keydock.connection-notice";
     NSEdgeInsets sectionInsets = NSEdgeInsetsMake(13, 18, 14, 18);
-    KDSurface *connection = surface(rows(@[heading(@"设备接入"), self.device, form, self.connectionNotice], 7), card, sectionInsets);
+    KDSurface *connection = surface(rows(@[heading(@"设备接入"), self.device, form, self.connectionNotice], 7),
+                                    card, sectionInsets);
     connection.cornerRadius = 10;
     showRow(self.connectionNotice, NO);
 
@@ -312,6 +324,31 @@ static NSGridView *checkGrid(NSArray<NSArray<NSView *> *> *checks, NSUInteger st
     self.accessCheckButton.accessibilityIdentifier = @"keydock.recheck-access";
     NSStackView *checkHeader = stack(@[heading(@"连接检查"), [NSView new], self.accessCheckButton],
                                      NSUserInterfaceLayoutOrientationHorizontal, 8);
+    self.accessNotice = wrappedLabel(@"", 13, secondary);
+    self.accessNotice.accessibilityIdentifier = @"keydock.access-notice";
+
+    self.modelPicker = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
+    self.modelPicker.accessibilityLabel = @"本机默认模型";
+    self.modelPicker.accessibilityIdentifier = @"keydock.model-picker";
+    self.modelPicker.target = self;
+    self.modelPicker.action = @selector(modelChanged:);
+    self.modelPicker.cell.lineBreakMode = NSLineBreakByTruncatingTail;
+    [self.modelPicker setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow
+                                               forOrientation:NSLayoutConstraintOrientationHorizontal];
+    [self.modelPicker.widthAnchor constraintGreaterThanOrEqualToConstant:140].active = YES;
+    self.refreshModelsButton = [self button:@"刷新列表" action:@selector(refreshModels:)];
+    self.refreshModelsButton.accessibilityIdentifier = @"keydock.refresh-models";
+    self.refreshModelsButton.toolTip = @"重新读取 KeyDock 网关公布的模型";
+    self.saveModelButton = [self button:@"保存模型" action:@selector(saveModel:)];
+    self.saveModelButton.accessibilityIdentifier = @"keydock.save-model";
+    self.saveModelButton.toolTip = @"将选中的模型保存为本机 Codex 的默认模型";
+    self.modelControls = stack(@[label(@"本机默认模型", 13, NSFontWeightRegular, primary), self.modelPicker,
+                                 self.refreshModelsButton, self.saveModelButton], NSUserInterfaceLayoutOrientationHorizontal, 8);
+    self.modelControls.distribution = NSStackViewDistributionFill;
+    self.modelDetails = wrappedLabel(@"", 12, secondary);
+    self.modelDetails.accessibilityIdentifier = @"keydock.model-details";
+    self.modelNotice = wrappedLabel(@"", 13, secondary);
+    self.modelNotice.accessibilityIdentifier = @"keydock.model-notice";
     NSMutableArray<NSArray<NSView *> *> *results = [NSMutableArray new];
     NSMutableArray<NSTextField *> *statuses = [NSMutableArray new];
     NSMutableArray<NSTextField *> *details = [NSMutableArray new];
@@ -343,13 +380,15 @@ static NSGridView *checkGrid(NSArray<NSArray<NSView *> *> *checks, NSUInteger st
                                       NSUserInterfaceLayoutOrientationHorizontal, 8);
     KDSurface *divider = surface(nil, badge, NSEdgeInsetsMake(0, 0, 0, 0));
     [divider.heightAnchor constraintEqualToConstant:1].active = YES;
-    self.accessNotice = wrappedLabel(@"", 13, secondary);
-    self.accessNotice.accessibilityIdentifier = @"keydock.access-notice";
-    KDSurface *checkCard = surface(rows(@[checkHeader, self.accessNotice, accessHeading, checkGrid(results, KD_CHECK_DEVICE, KD_CHECK_GOOGLE),
+    KDSurface *checkCard = surface(rows(@[checkHeader, self.accessNotice, self.modelControls, self.modelDetails, self.modelNotice,
+                                         accessHeading, checkGrid(results, KD_CHECK_DEVICE, KD_CHECK_GOOGLE),
                                          troubleshooting, divider, networkHeader, checkGrid(results, KD_CHECK_GOOGLE, stages.count)], 7),
                                   card, sectionInsets);
     checkCard.cornerRadius = 10;
     showRow(self.accessNotice, NO);
+    showRow(self.modelControls, NO);
+    showRow(self.modelDetails, NO);
+    showRow(self.modelNotice, NO);
     showRow(troubleshooting, NO);
 
     self.proxyTitle = label(@"未启用", 13, NSFontWeightSemibold, secondary);
@@ -428,6 +467,22 @@ static NSGridView *checkGrid(NSArray<NSArray<NSView *> *> *checks, NSUInteger st
         [footer.bottomAnchor constraintEqualToAnchor:root.bottomAnchor]
     ]];
 
+    self.window.autorecalculatesKeyViewLoop = NO;
+    self.server.nextKeyView = self.deviceKey;
+    self.deviceKey.nextKeyView = self.connectButton;
+    self.connectButton.nextKeyView = self.proxyModePicker;
+    self.proxyModePicker.nextKeyView = self.proxyButton;
+    self.proxyButton.nextKeyView = self.accessCheckButton;
+    self.accessCheckButton.nextKeyView = self.modelPicker;
+    self.modelPicker.nextKeyView = self.refreshModelsButton;
+    self.refreshModelsButton.nextKeyView = self.saveModelButton;
+    self.saveModelButton.nextKeyView = self.networkCheckButton;
+    self.networkCheckButton.nextKeyView = self.softwareButton;
+    self.softwareButton.nextKeyView = self.updateButton;
+    self.updateButton.nextKeyView = self.exportButton;
+    self.exportButton.nextKeyView = more;
+    more.nextKeyView = self.server;
+
     self.busy = YES;
     [self updateButtons];
     [self.window center];
@@ -487,7 +542,92 @@ static NSGridView *checkGrid(NSArray<NSArray<NSView *> *> *checks, NSUInteger st
     self.deviceKey.enabled = idle;
     self.restoreItem.enabled = idle && self.restorable;
     self.exportButton.enabled = idle;
+    [self renderModels];
     [self renderProxy];
+}
+
+- (void)updateModels:(NSArray<NSString *> *)options active:(NSString *)active assigned:(NSString *)assigned
+                error:(NSString *)error enrollment:(unsigned long long)enrollment {
+    BOOL enrollmentChanged = self.modelEnrollment != enrollment;
+    if (enrollmentChanged) {
+        self.modelEnrollment = enrollment;
+        self.pendingModel = nil;
+        [self showNotice:@"" failure:NO inField:self.modelNotice];
+    }
+    BOOL activeChanged = ![self.activeModel isEqualToString:active];
+    BOOL assignmentChanged = ![self.assignedModel isEqualToString:assigned];
+    BOOL listChanged = ![self.modelOptions isEqualToArray:options];
+    self.modelOptions = options;
+    self.activeModel = active;
+    self.assignedModel = assigned;
+    self.modelOptionsError = error;
+    if (enrollmentChanged || activeChanged || assignmentChanged || listChanged) {
+        NSArray<NSString *> *choices = options;
+        if (self.pendingModel && ![options containsObject:self.pendingModel]) {
+            choices = [options arrayByAddingObject:self.pendingModel];
+        }
+        [self.modelPicker removeAllItems];
+        if (choices.count == 0) [self.modelPicker addItemWithTitle:@"暂无可选模型"];
+        for (NSString *model in choices) {
+            [self.modelPicker addItemWithTitle:model];
+            self.modelPicker.lastItem.representedObject = model;
+        }
+        NSInteger defaultIndex = [self.modelPicker indexOfItemWithRepresentedObject:assigned];
+        if (defaultIndex >= 0) {
+            [self.modelPicker itemAtIndex:defaultIndex].title = [assigned stringByAppendingString:@"（服务端默认）"];
+        }
+        NSInteger selectedIndex = [self.modelPicker indexOfItemWithRepresentedObject:self.pendingModel ?: active];
+        if (selectedIndex < 0) selectedIndex = defaultIndex;
+        if (selectedIndex >= 0) [self.modelPicker selectItemAtIndex:selectedIndex];
+    }
+    [self renderModels];
+}
+
+- (void)renderModels {
+    NSString *selection = self.modelPicker.selectedItem.representedObject;
+    BOOL idle = self.paired && !self.busy && !self.quitting;
+    self.modelPicker.enabled = idle && (self.modelOptions.count > 0 || self.pendingModel.length > 0);
+    self.refreshModelsButton.enabled = idle && self.modelRefreshes == 0;
+    self.saveModelButton.enabled = self.modelPicker.enabled && selection.length > 0;
+    self.modelPicker.toolTip = selection;
+    NSString *listing = @"";
+    if (self.modelRefreshes > 0) {
+        listing = @"正在刷新网关模型列表…";
+    } else if (self.modelOptionsError.length) {
+        listing = self.modelOptionsError;
+    } else if (self.modelOptions.count == 0) {
+        listing = @"网关未返回可选模型，可刷新列表重试。";
+    }
+    NSString *current = self.activeModel.length ? [@"本机已配置：" stringByAppendingString:self.activeModel] : @"本机默认模型待核对";
+    NSString *detail = listing.length ? [NSString stringWithFormat:@"%@   ·   %@", current, listing] : current;
+    setText(self.modelDetails, detail);
+    showRow(self.modelControls, self.paired);
+    showRow(self.modelDetails, self.paired);
+    showRow(self.modelNotice, self.paired && self.modelNotice.stringValue.length > 0);
+}
+
+- (void)modelChanged:(id)sender {
+    NSString *previous = self.pendingModel;
+    self.pendingModel = self.modelPicker.selectedItem.representedObject;
+    if (previous && ![previous isEqualToString:self.pendingModel] && ![self.modelOptions containsObject:previous]) {
+        NSInteger index = [self.modelPicker indexOfItemWithRepresentedObject:previous];
+        if (index >= 0) [self.modelPicker removeItemAtIndex:index];
+    }
+    [self showNotice:@"" failure:NO inField:self.modelNotice];
+    [self renderModels];
+}
+
+- (void)refreshModels:(id)sender {
+    if (!self.refreshModelsButton.enabled) return;
+    self.modelRefreshes += 1;
+    [self renderModels];
+    kdMacAction(KD_REFRESH_MODELS, NULL, NULL);
+}
+
+- (void)saveModel:(id)sender {
+    if (!self.saveModelButton.enabled) return;
+    NSString *model = self.modelPicker.selectedItem.representedObject;
+    [self runAction:KD_SELECT_MODEL first:model second:nil progress:@"正在保存本机默认模型…" inField:self.modelNotice];
 }
 
 - (int)selectedProxyMode {
@@ -577,6 +717,7 @@ static NSGridView *checkGrid(NSArray<NSArray<NSView *> *> *checks, NSUInteger st
     [self resetChecksFrom:KD_CHECK_DEVICE through:KD_CHECK_PROXY];
     [self showTroubleshooting:@""];
     [self showNotice:@"" failure:NO inField:self.accessNotice];
+    [self showNotice:@"" failure:NO inField:self.modelNotice];
 }
 
 - (void)connect:(id)sender {
@@ -645,6 +786,7 @@ static NSGridView *checkGrid(NSArray<NSArray<NSView *> *> *checks, NSUInteger st
     [alert addButtonWithTitle:@"取消"].keyEquivalent = @"\e";
     [alert beginSheetModalForWindow:self.window completionHandler:^(NSModalResponse response) {
         if (response == NSAlertFirstButtonReturn) {
+            [self showNotice:@"" failure:NO inField:self.modelNotice];
             [self runAction:KD_RESTORE first:nil second:nil progress:@"正在恢复 Codex 配置…" inField:self.toolsNotice];
         }
     }];
@@ -696,12 +838,17 @@ void kdReopenWindow(void) {
     }
 }
 
-void kdSetState(const char *server, const char *device, const char *model,
-                int paired, int restorable, int subscription, int proxyMode,
+void kdSetState(const char *server, const char *device, const char *activeModel,
+                const char *assignedModel, const char *modelOptions, const char *modelOptionsError,
+                unsigned long long modelEnrollment, int paired, int restorable, int subscription, int proxyMode,
                 const char *updatedAt, int refreshFailed) {
     @autoreleasepool {
         NSString *initialServer = server ? str(server) : nil;
-        NSString *deviceName = str(device), *modelName = str(model), *updated = str(updatedAt);
+        NSString *deviceName = str(device), *updated = str(updatedAt);
+        NSString *active = str(activeModel), *assigned = str(assignedModel), *listError = str(modelOptionsError);
+        NSData *optionsData = [str(modelOptions) dataUsingEncoding:NSUTF8StringEncoding];
+        id decodedOptions = [NSJSONSerialization JSONObjectWithData:optionsData options:0 error:NULL];
+        NSArray<NSString *> *options = [decodedOptions isKindOfClass:NSArray.class] ? decodedOptions : @[];
         dispatch_async(dispatch_get_main_queue(), ^{
             if (ui.quitting) return;
             if (initialServer) {
@@ -712,15 +859,14 @@ void kdSetState(const char *server, const char *device, const char *model,
             ui.deviceKey.placeholderString = paired ? @"同一服务器可留空" : @"输入设备密钥";
             setText(ui.pairingStatus, paired ? @"已保存设备授权" : @"等待设备接入");
             ui.pairingStatus.textColor = paired ? success() : muted();
-            if (deviceName.length && modelName.length) {
-                setText(ui.device, [NSString stringWithFormat:@"设备 %@   ·   模型 %@", deviceName, modelName]);
-            } else if (deviceName.length) {
+            if (deviceName.length) {
                 setText(ui.device, [@"设备 " stringByAppendingString:deviceName]);
             } else {
                 setText(ui.device, @"请输入管理员提供的服务器地址和设备密钥。");
             }
             ui.restorable = restorable;
             ui.subscription = subscription;
+            [ui updateModels:options active:active assigned:assigned error:listError enrollment:modelEnrollment];
             [ui updateProxyMode:proxyMode];
             if (initialServer) [ui.window makeFirstResponder:paired ? ui.connectButton : ui.server];
             NSString *updatedText = updated.length ? [@"订阅最近更新  " stringByAppendingString:updated] : @"订阅尚未刷新";
@@ -730,6 +876,13 @@ void kdSetState(const char *server, const char *device, const char *model,
             showRow(ui.proxyUpdated, subscription);
         });
     }
+}
+
+void kdChangeModelRefreshes(int change) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        ui.modelRefreshes = MAX(0, ui.modelRefreshes + change);
+        if (!ui.quitting) [ui renderModels];
+    });
 }
 
 void kdSetCheck(int row, const char *status, const char *message, const char *hint) {
@@ -746,16 +899,23 @@ void kdSetCheck(int row, const char *status, const char *message, const char *hi
                 passed = @"一致";
                 skipped = @"未校验";
             }
-            BOOL mismatch = row == KD_CHECK_EGRESS && [outcome isEqualToString:@"warning"];
+            BOOL warning = [outcome isEqualToString:@"warning"];
+            BOOL mismatch = row == KD_CHECK_EGRESS && warning;
             if ([outcome isEqualToString:@"ok"]) {
                 field.stringValue = passed;
                 field.textColor = success();
             } else if (mismatch) {
                 field.stringValue = @"不一致";
                 field.textColor = danger();
+            } else if (warning) {
+                field.stringValue = @"提示";
+                field.textColor = accent();
             } else if ([outcome isEqualToString:@"failed"]) {
                 field.stringValue = failed;
                 field.textColor = danger();
+            } else if ([outcome isEqualToString:@"pending"]) {
+                field.stringValue = @"待检查";
+                field.textColor = muted();
             } else {
                 BOOL running = [outcome isEqualToString:@"running"];
                 field.stringValue = running ? @"进行中" : skipped;
@@ -792,6 +952,7 @@ void kdFinishOperation(const char *message, int failed) {
         dispatch_async(dispatch_get_main_queue(), ^{
             if (ui.quitting) return;
             ui.busy = NO;
+            if (ui.operationNotice == ui.modelNotice && !failed) ui.pendingModel = nil;
             [ui updateButtons];
             [ui showNotice:notice failure:failed inField:ui.operationNotice];
             ui.operationNotice = nil;

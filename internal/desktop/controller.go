@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -31,22 +32,24 @@ type Proxy interface {
 
 type Backend struct {
 	Apply              func(home, stateDir, base, model, key string) error
+	SetModel           func(home, stateDir, base, model, key string) error
 	Restore            func(home, stateDir string) error
 	Configured         func(home, stateDir string) bool
 	MatchingModel      func(home, stateDir, base, key string) (string, error)
 	Protect, Unprotect func([]byte) ([]byte, error)
 	Fetch              func(context.Context, string, string) (connect.DeviceConfig, error)
 	TestModel          func(context.Context, connect.Profile) error
+	ListModels         func(context.Context, connect.Profile) ([]string, error)
 }
 
 func SystemBackend(stateDir string) Backend {
 	client := connect.Client{}
 	return Backend{
-		Apply: codex.Apply, Restore: codex.Restore,
+		Apply: codex.Apply, SetModel: codex.SetModel, Restore: codex.Restore,
 		Configured: codex.Configured, MatchingModel: codex.MatchingModel,
 		Protect:   func(data []byte) ([]byte, error) { return codex.ProtectForState(stateDir, data) },
 		Unprotect: func(data []byte) ([]byte, error) { return codex.UnprotectForState(stateDir, data) },
-		Fetch:     client.Fetch, TestModel: client.TestModel,
+		Fetch:     client.Fetch, TestModel: client.TestModel, ListModels: client.ListModels,
 	}
 }
 
@@ -59,20 +62,27 @@ type enrollment struct {
 }
 
 type Controller struct {
-	operation      sync.Mutex
-	mu             sync.RWMutex
-	device         enrollment
-	proxy          Proxy
-	ops            Backend
-	home, stateDir string
-	diagnostics    *diagnostics.Log
-	checkedAt      time.Time
-	refreshFailed  bool
-	networkChanged chan struct{}
+	operation           sync.Mutex
+	mu                  sync.RWMutex
+	device              enrollment
+	proxy               Proxy
+	ops                 Backend
+	home, stateDir      string
+	diagnostics         *diagnostics.Log
+	checkedAt           time.Time
+	refreshFailed       bool
+	networkChanged      chan struct{}
+	modelCatalog        []string
+	modelCatalogError   string
+	modelCatalogRequest uint64
+	modelEnrollment     uint64
 }
 
 type State struct {
 	ServerURL, Device, Model, Base, ProxyAddress        string
+	AssignedModel, ModelOptionsError                    string
+	ModelOptions                                        []string
+	ModelEnrollment                                     uint64
 	Paired, Configured, Restorable, Proxy, Subscription bool
 	ProxyMode                                           proxy.Mode
 	SubscriptionCheckedAt                               time.Time
@@ -116,6 +126,7 @@ func (c *Controller) ActiveProxyMode() proxy.Mode { return c.proxy.ActiveMode() 
 func (c *Controller) State() State {
 	c.mu.RLock()
 	p, checkedAt, refreshFailed := c.device, c.checkedAt, c.refreshFailed
+	catalog, listErr, modelEnrollment := slices.Clone(c.modelCatalog), c.modelCatalogError, c.modelEnrollment
 	c.mu.RUnlock()
 	var model string
 	if p.Key != "" {
@@ -127,7 +138,8 @@ func (c *Controller) State() State {
 	}
 	mode := c.ActiveProxyMode()
 	return State{ServerURL: p.ServerURL, Device: p.DeviceName, Model: displayModel, Base: p.BaseURL, Paired: p.DeviceKey != "" && p.ServerURL != "",
-		Configured: model != "",
+		Configured: model != "", AssignedModel: p.Model, ModelOptions: modelChoices(p.Model, model, catalog),
+		ModelOptionsError: listErr, ModelEnrollment: modelEnrollment,
 		Restorable: c.ops.Configured(c.home, c.stateDir), Proxy: mode != "", Subscription: p.SubscriptionURL != "",
 		ProxyMode: mode, ProxyAddress: c.ProxyAddress(), SubscriptionCheckedAt: checkedAt, SubscriptionUpdatedAt: p.SubscriptionUpdatedAt, SubscriptionRefreshFailed: refreshFailed}
 }
@@ -145,6 +157,11 @@ func (c *Controller) persist(p enrollment) error {
 	c.mu.Lock()
 	if c.device.SubscriptionURL != p.SubscriptionURL {
 		c.checkedAt, c.refreshFailed = time.Time{}, false
+	}
+	if c.device.BaseURL != p.BaseURL || c.device.Key != p.Key || c.device.ServerURL != p.ServerURL || c.device.DeviceKey != p.DeviceKey {
+		c.modelCatalog, c.modelCatalogError = nil, ""
+		c.modelCatalogRequest++
+		c.modelEnrollment++
 	}
 	c.device = p
 	c.mu.Unlock()

@@ -154,6 +154,19 @@ func (ui *nativeWindow) build(icon *walk.Icon) error {
 				ToolTipText: "使用已保存的设备授权检查接入状态", MinSize: d.Size{Width: 116, Height: 28}, OnClicked: ui.recheckAccess},
 		}},
 		note(&ui.accessNotice),
+		d.Composite{AssignTo: &ui.modelControls, Visible: false, Layout: fieldLayout, Children: []d.Widget{
+			d.Label{Text: "本机默认模型", TextColor: colors.muted},
+			d.Composite{Layout: inline, Children: []d.Widget{
+				d.ComboBox{AssignTo: &ui.modelChoices, Accessibility: d.Accessibility{Name: "本机默认模型"},
+					MinSize: d.Size{Width: 144}, MaxSize: d.Size{Width: 226}},
+				d.PushButton{AssignTo: &ui.reloadModels, Text: "刷新列表", UseLayoutFlags: true,
+					MinSize: d.Size{Width: 82, Height: 28}, OnClicked: ui.refreshModelOptions},
+				d.PushButton{AssignTo: &ui.saveModel, Text: "保存模型", UseLayoutFlags: true,
+					MinSize: d.Size{Width: 82, Height: 28}, OnClicked: ui.selectModel},
+			}},
+			note(&ui.modelSummary),
+			note(&ui.modelNotice),
+		}},
 		subheading("设备接入检测"),
 		ui.checkGrid(connectionStages),
 		troubleshooting,
@@ -195,6 +208,7 @@ func (ui *nativeWindow) build(icon *walk.Icon) error {
 	if err != nil {
 		return err
 	}
+	ui.modelChoices.CurrentIndexChanged().Attach(ui.enableModelControls)
 	// An empty native toolbar otherwise covers the header in some print captures.
 	toolbar := ui.window.ToolBar()
 	ui.window.SetToolBar(nil)
@@ -277,7 +291,8 @@ func (ui *nativeWindow) renderNetworkAction() {
 
 func (ui *nativeWindow) revealFocusedControls() {
 	// ScrollView does not scroll focused children into view during keyboard navigation.
-	for _, control := range []walk.Widget{ui.server, ui.key, ui.connect, ui.proxyModes, ui.proxy, ui.accessCheck, ui.timeSettings, ui.recheck} {
+	for _, control := range []walk.Widget{ui.server, ui.key, ui.connect, ui.proxyModes, ui.proxy, ui.accessCheck,
+		ui.modelChoices, ui.reloadModels, ui.saveModel, ui.timeSettings, ui.recheck} {
 		control.FocusedChanged().Attach(func() {
 			if !control.Focused() {
 				return

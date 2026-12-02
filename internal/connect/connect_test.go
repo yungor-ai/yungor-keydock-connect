@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -86,6 +87,21 @@ func TestFetchDefaultsUnassignedModel(t *testing.T) {
 	}
 }
 
+func TestListModelsUsesSavedGatewayAndAPIKey(t *testing.T) {
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/prefix/v1/models" || r.Header.Get("Authorization") != "Bearer "+api {
+			t.Error("unexpected catalog request")
+		}
+		body := map[string]any{"data": []map[string]string{{"id": "second"}, {"id": "first"}, {"id": "first"}, {"id": " "}, {"id": api}}}
+		json.NewEncoder(w).Encode(body)
+	}))
+	defer server.Close()
+	actual, err := (Client{HTTP: server.Client()}).ListModels(t.Context(), Profile{BaseURL: server.URL + "/prefix/v1/", Key: api})
+	if err != nil || !slices.Equal(actual, []string{"first", "second"}) {
+		t.Fatalf("got %v, %v", actual, err)
+	}
+}
+
 func TestRejectsRedirectAndExcessiveResponses(t *testing.T) {
 	var leaked atomic.Bool
 	var mode string
@@ -116,6 +132,9 @@ func TestRejectsRedirectAndExcessiveResponses(t *testing.T) {
 	mode = "redirect"
 	if err := c.TestModel(context.Background(), Profile{BaseURL: s.URL, Model: "m", Key: api}); err == nil {
 		t.Fatal("model redirect accepted")
+	}
+	if _, err := c.ListModels(context.Background(), Profile{BaseURL: s.URL, Key: api}); err == nil {
+		t.Fatal("model catalog redirect accepted")
 	}
 	if leaked.Load() {
 		t.Fatal("credential-bearing redirect followed")

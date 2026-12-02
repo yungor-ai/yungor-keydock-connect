@@ -74,7 +74,8 @@ type revision struct {
 	Digest                  string
 	Key                     string
 	BaseURL, Model, Command string
-	PreferredModel          bool `json:"PreferredModel,omitempty"`
+	PreferredModel          bool   `json:"PreferredModel,omitempty"`
+	ImageInstructions       string `json:"ImageInstructions,omitempty"` // Exact text added, including its separator.
 }
 
 type pending struct {
@@ -99,6 +100,10 @@ func (s *state) expected() string {
 		return s.Active.Digest
 	}
 	return s.Original.digest()
+}
+
+func (s *state) matchesProfile(base, key, executable string) bool {
+	return s != nil && s.Active != nil && s.Active.Key == key && s.Active.BaseURL == base && s.Active.Command == executable
 }
 
 type storage struct {
@@ -209,6 +214,19 @@ func Apply(home, stateDir, baseURL, model, key string) error {
 }
 
 func (store storage) apply(home, dir, base, model, key string) error {
+	return store.writeModel(home, dir, base, model, key, false)
+}
+
+// SetModel changes only the local model of the matching, currently configured KeyDock profile.
+func SetModel(home, stateDir, baseURL, model, key string) error {
+	return system(stateDir).setModel(home, stateDir, baseURL, model, key)
+}
+
+func (store storage) setModel(home, dir, base, model, key string) error {
+	return store.writeModel(home, dir, base, model, key, true)
+}
+
+func (store storage) writeModel(home, dir, base, model, key string, explicit bool) error {
 	if err := validInputs(base, model, key); err != nil {
 		return err
 	}
@@ -225,6 +243,9 @@ func (store storage) apply(home, dir, base, model, key string) error {
 		if err != nil {
 			return err
 		}
+		if explicit && !s.matchesProfile(base, key, exe) {
+			return profileMismatch
+		}
 		cfg, err := readSnapshot(filepath.Join(home, "config.toml"))
 		if err != nil {
 			return err
@@ -236,8 +257,8 @@ func (store storage) apply(home, dir, base, model, key string) error {
 		if err != nil {
 			return err
 		}
-		rev := revision{BaseURL: base, Model: model, Key: key, Command: exe}
-		if s.Active != nil && strings.TrimRight(s.Active.BaseURL, "/") == strings.TrimRight(base, "/") {
+		rev := revision{BaseURL: base, Model: model, Key: key, Command: exe, PreferredModel: explicit}
+		if !explicit && s.Active != nil && strings.TrimRight(s.Active.BaseURL, "/") == strings.TrimRight(base, "/") {
 			live, err := parseSettings(cfg.Data)
 			if err != nil {
 				return conflict
@@ -247,7 +268,13 @@ func (store storage) apply(home, dir, base, model, key string) error {
 				rev.Model, rev.PreferredModel = model, true
 			}
 		}
-		data, err := render(baseline.Data, rev.BaseURL, rev.Model, rev.Command)
+		var data []byte
+		if explicit {
+			rev.ImageInstructions = s.Active.ImageInstructions
+			data, err = renderModel(cfg.Data, rev.Model)
+		} else {
+			data, err = rev.render(baseline.Data)
+		}
 		if err != nil {
 			return err
 		}
@@ -417,7 +444,7 @@ func (store storage) matchingModel(home, dir, base, key string) (string, error) 
 		if err != nil {
 			return err
 		}
-		if s == nil || s.Active == nil || s.Active.Key != key || s.Active.BaseURL != base || s.Active.Command != executable {
+		if !s.matchesProfile(base, key, executable) {
 			return profileMismatch
 		}
 		cfg, err := readSnapshot(filepath.Join(home, "config.toml"))

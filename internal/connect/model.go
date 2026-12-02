@@ -8,6 +8,8 @@ import (
 	"errors"
 	"io"
 	"mime"
+	"net/http"
+	"slices"
 	"strings"
 	"time"
 )
@@ -15,6 +17,44 @@ import (
 const modelLimit = 1 << 20
 
 var errNoCompletion = errors.New("模型服务未返回完整的文本回复")
+
+// ListModels reads the gateway's advertised model IDs for the device key's API profile.
+func (c Client) ListModels(ctx context.Context, p Profile) ([]string, error) {
+	u, err := endpoint(p.BaseURL, false)
+	if err != nil {
+		return nil, err
+	}
+	if !token(p.Key) {
+		return nil, errors.New("模型 API 密钥格式无效")
+	}
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	resp, err := c.request(ctx, http.MethodGet, u.JoinPath("models"), p.Key, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	data, err := readLimited(resp.Body, modelLimit)
+	if err != nil {
+		return nil, err
+	}
+	var list struct {
+		Data []struct {
+			ID string `json:"id"`
+		} `json:"data"`
+	}
+	if json.Unmarshal(data, &list) != nil || list.Data == nil {
+		return nil, errors.New("模型网关返回的列表格式无效")
+	}
+	models := make([]string, 0, len(list.Data))
+	for _, item := range list.Data {
+		if valid(item.ID, 200) && item.ID != p.Key {
+			models = append(models, item.ID)
+		}
+	}
+	slices.Sort(models)
+	return slices.Compact(models), nil
+}
 
 type modelResponse struct {
 	Status string          `json:"status"`

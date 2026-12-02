@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"reflect"
 	"sort"
+	"strings"
 
 	"github.com/pelletier/go-toml/v2"
 	"github.com/pelletier/go-toml/v2/unstable"
@@ -42,7 +43,7 @@ func rootLiterals(doc []byte) map[string]string {
 			continue
 		}
 		names := keys(n)
-		if len(names) == 1 && (names[0] == "model" || names[0] == "model_provider") {
+		if len(names) == 1 && (names[0] == "model" || names[0] == "model_provider" || names[0] == instructionsKey) {
 			result[names[0]] = string(p.Raw(n.Value().Raw))
 		}
 	}
@@ -127,7 +128,8 @@ func (s *state) managedSettings(current snapshot) (map[string]any, error) {
 	if current.digest() == s.Active.Digest {
 		return live, nil
 	}
-	installed, err := render(nil, s.Active.BaseURL, s.Active.Model, s.Active.Command)
+	rev := *s.Active
+	installed, err := rev.render(nil)
 	if err != nil {
 		return nil, conflict
 	}
@@ -170,7 +172,34 @@ func (s *state) unconfigured(current snapshot) (snapshot, error) {
 		case unstable.KeyValue:
 			path := append(append([]string(nil), table...), keys(n)...)
 			expr := n.Raw
-			if len(path) == 1 && (path[0] == "model" || path[0] == "model_provider") {
+			if len(path) == 1 && path[0] == instructionsKey && s.Active.ImageInstructions != "" {
+				value, ok := live[instructionsKey].(string)
+				if !ok {
+					continue
+				}
+				before, after, found := strings.Cut(value, s.Active.ImageInstructions)
+				if !found {
+					// The user can change the surrounding whitespace or remove
+					// our entire instruction while editing their own text.
+					before, after, found = strings.Cut(value, strings.TrimPrefix(s.Active.ImageInstructions, "\n\n"))
+				}
+				if !found {
+					continue
+				}
+				remaining := before + after
+				if _, had := original[instructionsKey]; !had && remaining == "" {
+					edits = append(edits, removeExpression(body, int(expr.Offset), int(expr.Offset+expr.Length)))
+					delete(live, instructionsKey)
+				} else {
+					replacement := quoted(remaining)
+					if remaining == original[instructionsKey] {
+						replacement = originalValues[instructionsKey]
+					}
+					r := n.Value().Raw
+					edits = append(edits, edit{int(r.Offset), int(r.Offset + r.Length), replacement})
+					live[instructionsKey] = remaining
+				}
+			} else if len(path) == 1 && (path[0] == "model" || path[0] == "model_provider") {
 				if raw, ok := originalValues[path[0]]; ok {
 					r := n.Value().Raw
 					edits = append(edits, edit{int(r.Offset), int(r.Offset + r.Length), raw})
@@ -194,11 +223,7 @@ func (s *state) unconfigured(current snapshot) (snapshot, error) {
 		output.Write(bom)
 	}
 	if raw, hadModel := originalValues["model"]; hadModel && live["model"] == nil {
-		newline := "\n"
-		if bytes.Contains(body, []byte("\r\n")) {
-			newline = "\r\n"
-		}
-		output.WriteString("model = " + raw + newline)
+		output.WriteString("model = " + raw + lineEnding(body))
 	}
 	last := 0
 	for _, e := range edits {
