@@ -282,6 +282,49 @@ func TestConcurrentSetup(t *testing.T) {
 	}
 }
 
+func TestRestoreReportsMissingBackupWhileUsingKeyDock(t *testing.T) {
+	store, home, dir := testStore(t), t.TempDir(), t.TempDir()
+	path := filepath.Join(home, "config.toml")
+	original := "model = 'original'\nmodel_provider = 'openai'\n"
+	mustWrite(t, path, original)
+	if err := store.apply(home, dir, gateway, "enrolled", "test-key"); err != nil {
+		t.Fatal(err)
+	}
+	managed := read(t, path)
+	if err := os.Remove(filepath.Join(dir, stateName)); err != nil {
+		t.Fatal(err)
+	}
+	if !store.configured(home, dir) {
+		t.Fatal("the restore action cannot report a missing backup")
+	}
+	if err := store.restore(home, dir); !errors.Is(err, missingBackup) {
+		t.Fatalf("managed config with no backup: got %v", err)
+	}
+	if read(t, path) != managed {
+		t.Fatal("restore without a backup changed the managed config")
+	}
+
+	mustWrite(t, path, original)
+	if store.configured(home, dir) {
+		t.Fatal("restore action enabled for unrelated provider")
+	}
+	if err := store.restore(home, dir); err != nil {
+		t.Fatal(err)
+	}
+	if read(t, path) != original {
+		t.Fatal("restore changed the unrelated config")
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.restore(home, dir); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("restore unexpectedly created config: %v", err)
+	}
+}
+
 func TestThreeWayRestoreAndReconfigure(t *testing.T) {
 	for _, reapply := range []bool{false, true} {
 		store, home, dir := testStore(t), t.TempDir(), t.TempDir()

@@ -21,6 +21,7 @@ import (
 var conflict = errors.New("Codex 配置已被其他程序或用户修改，请点击「连接并测试」重新同步（将自动备份当前配置）")
 var profileMismatch = errors.New("本机 Codex 配置与当前设备不一致，请点击「连接并测试」同步")
 var invalidModel = errors.New("本机 Codex 未配置有效的模型")
+var missingBackup = errors.New("Codex 仍在使用 KeyDock，但找不到原配置备份，无法自动恢复")
 
 type snapshot struct {
 	Present bool
@@ -492,12 +493,18 @@ func (store storage) restore(home, dir string) error {
 	}
 	return underLock(dir, func() error {
 		s, err := store.load(dir, home)
-		if err != nil || s == nil {
+		if err != nil {
 			return err
 		}
 		cfg, err := readSnapshot(filepath.Join(home, "config.toml"))
 		if err != nil {
 			return err
+		}
+		if s == nil {
+			if selectsKeyDock(cfg) {
+				return missingBackup
+			}
+			return nil
 		}
 		baseline, err := s.unconfigured(cfg)
 		if err != nil {
@@ -524,14 +531,23 @@ func (store storage) credential(dir string) (string, error) {
 	return key, err
 }
 
+func selectsKeyDock(cfg snapshot) bool {
+	live, err := parseSettings(cfg.Data)
+	return err == nil && live["model_provider"] == providerID
+}
+
 func Configured(home, stateDir string) bool { return system(stateDir).configured(home, stateDir) }
 func (store storage) configured(home, dir string) bool {
 	home, err := resolveHome(home)
 	if err != nil {
 		return false
 	}
-	// Checking status on a fresh install should not create any files.
-	if _, err := os.Stat(filepath.Join(dir, stateName)); err != nil {
+	// Keep the restore action available if KeyDock is selected but its backup
+	// is missing. Checking on a fresh install must not create any files.
+	if _, err := os.Stat(filepath.Join(dir, stateName)); errors.Is(err, fs.ErrNotExist) {
+		cfg, err := readSnapshot(filepath.Join(home, "config.toml"))
+		return err == nil && selectsKeyDock(cfg)
+	} else if err != nil {
 		return false
 	}
 	var selected bool

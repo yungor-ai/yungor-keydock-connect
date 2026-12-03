@@ -1067,13 +1067,15 @@ static NSGridView *checkGrid(NSArray<NSArray<NSView *> *> *checks, NSUInteger st
 - (void)restore:(id)sender {
     NSAlert *alert = [NSAlert new];
     alert.messageText = @"恢复 KeyDock 接入前的 Codex 设置？";
-    alert.informativeText = @"将撤销接入助手管理的模型和提供商设置，并保留其他 Codex 设置。";
+    alert.informativeText = @"将撤销接入助手管理的模型和提供商设置。恢复后，请完全退出 Codex，再打开并新建对话。";
     [alert addButtonWithTitle:@"恢复配置"];
     [alert addButtonWithTitle:@"取消"].keyEquivalent = @"\e";
     [alert beginSheetModalForWindow:self.window completionHandler:^(NSModalResponse response) {
         if (response == NSAlertFirstButtonReturn) {
             [self showNotice:@"" failure:NO inField:self.modelNotice];
             [self runAction:KD_RESTORE first:nil second:nil progress:@"正在恢复 Codex 配置…" inField:self.toolsNotice];
+        } else {
+            [self showNotice:@"已取消恢复原 Codex 配置" failure:NO inField:self.toolsNotice];
         }
     }];
 }
@@ -1280,7 +1282,7 @@ void kdFinishOperation(const char *message, int failed) {
             ui.operationNotice = nil;
             if (ui.restoring && !failed) {
                 [ui resetChecksFrom:KD_CHECK_CODEX through:KD_CHECK_MODEL];
-                [ui showNotice:@"已恢复原 Codex 配置。再次接入时请点击「连接并测试」。"
+                [ui showNotice:@"已恢复原 Codex 配置。请完全退出 Codex，再打开并新建对话。"
                         failure:NO inField:ui.connectionNotice];
             }
             ui.restoring = NO;

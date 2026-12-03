@@ -471,11 +471,12 @@ func (ui *nativeWindow) startConnect() {
 
 func (ui *nativeWindow) restoreCodex() {
 	const title = "恢复原 Codex 配置"
-	const message = "这会撤销接入助手为 Codex 写入的 KeyDock 配置。需要再次使用时，请点击「连接并测试」。"
+	const message = "这会撤销接入助手为 Codex 写入的 KeyDock 配置。恢复后，请完全退出 Codex，再打开并新建对话。"
 	ui.confirmingAction = true
 	choice := walk.MsgBox(ui.window, title, message, walk.MsgBoxOKCancel|walk.MsgBoxIconWarning|walk.MsgBoxDefButton2)
 	ui.confirmingAction = false
 	if choice != win.IDOK {
+		ui.setMessage("已取消恢复原 Codex 配置", ui.colors.muted)
 		return
 	}
 	ui.runTask(ui.message, "正在恢复 Codex 配置…", func(context.Context) error {
@@ -490,7 +491,7 @@ func (ui *nativeWindow) restoreCodex() {
 		ui.renderChecks()
 		ui.setNotice(ui.modelNotice, "", ui.colors.muted)
 		ui.setNotice(ui.connectionNotice, "已恢复原 Codex 配置，再次使用时请连接并测试。", ui.colors.muted)
-		ui.setMessage("已恢复原 Codex 配置", ui.colors.success)
+		ui.setMessage("已恢复原 Codex 配置。请完全退出 Codex，再打开并新建对话。", ui.colors.success)
 	})
 }
 
