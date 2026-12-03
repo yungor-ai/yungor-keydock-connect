@@ -51,6 +51,13 @@ func encodeFixturePNG(t *testing.T, red uint8) []byte {
 	return output.Bytes()
 }
 
+// The parent and its subprocess share only synthetic enrollment state in the
+// temporary Codex profile. The fixture needs no OS keychain or device credentials.
+func fixtureStore() storage {
+	identity := func(data []byte) ([]byte, error) { return data, nil }
+	return storage{seal: identity, open: identity, executable: os.Executable}
+}
+
 // Let Codex launch the real MCP server implementation from this test executable.
 // Its TLS client trusts only the gateway certificate inside the isolated profile.
 func TestMain(m *testing.M) {
@@ -63,13 +70,15 @@ func TestMain(m *testing.M) {
 		fmt.Fprintln(os.Stderr, "isolated fixture certificate unavailable")
 		os.Exit(1)
 	}
-	origin, err := os.ReadFile(filepath.Join(profile, "fixture-origin"))
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "isolated fixture endpoint unavailable")
-		os.Exit(1)
-	}
+	store := fixtureStore()
+	stateDir := filepath.Join(profile, "fixture-state")
 	if os.Args[1] == "--credential" {
-		fmt.Fprintln(os.Stdout, fixtureKey)
+		key, err := store.credential(stateDir)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		fmt.Fprintln(os.Stdout, key)
 		return
 	}
 	roots := x509.NewCertPool()
@@ -82,7 +91,7 @@ func TestMain(m *testing.M) {
 		HTTP: &http.Client{Transport: &http.Transport{
 			TLSClientConfig: &tls.Config{RootCAs: roots},
 		}},
-		Profile: func() (string, string, error) { return string(origin), fixtureKey, nil },
+		Profile: func() (string, string, error) { return store.imageProfile(profile, stateDir) },
 	}
 	workspace, err := imagemcp.SetupWorkspace("", os.Getenv("KEYDOCK_IMAGE_WORKSPACE"), profile)
 	if err != nil {
@@ -430,22 +439,17 @@ func TestInstalledCodexWithLocalGateway(t *testing.T) {
 	server.TLS = &tls.Config{Certificates: []tls.Certificate{{Certificate: [][]byte{leafDER, caDER}, PrivateKey: leafKey}}, MinVersion: tls.VersionTLS12}
 	server.StartTLS()
 	defer server.Close()
-	help, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
-	store := testStore(t)
-	store.executable = func() (string, error) { return help, nil }
-	if err := store.apply(profile, filepath.Join(dir, "state"), server.URL+"/v1", model, fixtureKey); err != nil {
+	if err := fixtureStore().apply(profile, filepath.Join(profile, "fixture-state"), server.URL+"/v1", model, fixtureKey); err != nil {
 		t.Fatal(err)
 	}
 	ca := filepath.Join(profile, "fixture-ca.pem")
 	if err := os.WriteFile(ca, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER}), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(profile, "fixture-origin"), []byte(server.URL+"/v1"), 0600); err != nil {
-		t.Fatal(err)
-	}
+	// Codex persists the user's tool decision after Connect has recorded the
+	// managed configuration digest. The next real MCP process must accept it.
+	config := filepath.Join(profile, "config.toml")
+	mustWrite(t, config, read(t, config)+"\n[mcp_servers.keydock-connect.tools.generate_image]\napproval_mode = \"approve\"\n")
 	codex := startCodexTestSession(t, binary, dir, profile, ca)
 	codex.send(t, 0, "initialize", map[string]any{"clientInfo": map[string]any{"name": "keydock-qa", "version": "1.0"}})
 	var initialized json.RawMessage
@@ -484,8 +488,8 @@ func TestInstalledCodexWithLocalGateway(t *testing.T) {
 					ToolName string `json:"tool_name"`
 				} `json:"_meta"`
 			}
-			if err := json.Unmarshal(msg.Params, &approval); err != nil || approval.ServerName != "keydock-connect" || approval.Meta.Kind != "mcp_tool_call" || (approval.Meta.ToolName != "generate_image" && approval.Meta.ToolName != "edit_image") {
-				t.Fatal("unexpected Codex approval request")
+			if err := json.Unmarshal(msg.Params, &approval); err != nil || approval.ServerName != "keydock-connect" || approval.Meta.Kind != "mcp_tool_call" || approval.Meta.ToolName != "edit_image" {
+				t.Fatalf("unexpected Codex approval request for %q", approval.Meta.ToolName)
 			}
 			if err := codex.write.Encode(map[string]any{"jsonrpc": "2.0", "id": msg.ID, "result": map[string]any{"action": "accept", "content": map[string]any{}}}); err != nil {
 				t.Fatal(err)
@@ -511,5 +515,5 @@ func TestInstalledCodexWithLocalGateway(t *testing.T) {
 	if generated.Load() != 1 || edited.Load() != 1 || responses.Load() != 3 {
 		t.Fatalf("unexpected fixture request counts (generation %d, editing %d, text %d)", generated.Load(), edited.Load(), responses.Load())
 	}
-	t.Logf("%s completed a Codex turn with the real MCP worker: one approved generation, one approved edit, both files byte-exact", model)
+	t.Logf("%s completed a Codex turn with the real MCP worker: persisted generation approval, one successful edit, both files byte-exact", model)
 }

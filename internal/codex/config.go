@@ -5,8 +5,10 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"maps"
 	"net/url"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"unicode"
@@ -108,9 +110,27 @@ func inlineSeparator(body []byte, at int, entries map[string]any) string {
 	return ", "
 }
 
+// Encode each additional option as one TOML assignment. Nested tables are
+// inline so the same values work in both inline and ordinary registrations.
+func extraAssignments(live map[string]any, owned ...string) ([]string, error) {
+	var result []string
+	for _, key := range slices.Sorted(maps.Keys(live)) {
+		if slices.Contains(owned, key) {
+			continue
+		}
+		var encoded bytes.Buffer
+		err := toml.NewEncoder(&encoded).SetTablesInline(true).Encode(map[string]any{key: live[key]})
+		if err != nil {
+			return nil, err
+		}
+		result = append(result, strings.TrimSuffix(encoded.String(), "\n"))
+	}
+	return result, nil
+}
+
 // Build from the original bytes on each apply so our own tables never accumulate.
 // Edit root string literals only; all existing comments and unrelated settings survive.
-func (rev *revision) render(original []byte) ([]byte, error) {
+func (rev *revision) render(original []byte, previous map[string]any) ([]byte, error) {
 	if !filepath.IsAbs(rev.Command) {
 		return nil, errors.New("凭据助手路径必须为绝对路径")
 	}
@@ -190,6 +210,26 @@ func (rev *revision) render(original []byte) ([]byte, error) {
 		// or publish the result before Codex times out the tool.
 		mcpFields = append(mcpFields, `env_vars = ["CODEX_HOME", "KEYDOCK_IMAGE_WORKSPACE"]`, "tool_timeout_sec = 360")
 	}
+	// When replacing an existing registration, carry forward data outside its
+	// managed keys, including fields introduced by future Codex versions.
+	provider := providerValues(previous)
+	providerExtras, err := extraAssignments(provider, "name", "base_url", "wire_api", "auth")
+	if err != nil {
+		return nil, err
+	}
+	pairs = append(pairs, providerExtras...)
+	previousAuth, _ := provider["auth"].(map[string]any)
+	authExtras, err := extraAssignments(previousAuth, "command", "args")
+	if err != nil {
+		return nil, err
+	}
+	auth = append(auth, authExtras...)
+	mcpExtras, err := extraAssignments(mcpValues(previous), "command", "args", "env_vars", "tool_timeout_sec")
+	if err != nil {
+		return nil, err
+	}
+	mcpFields = append(mcpFields, mcpExtras...)
+
 	var suffix strings.Builder
 	if inlineProvidersAt >= 0 {
 		// An inline table is sealed in TOML and cannot be extended using a table header.

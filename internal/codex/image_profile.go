@@ -30,8 +30,13 @@ func (store storage) imageProfile(home, dir string) (string, string, error) {
 		if err != nil {
 			return err
 		}
-		if _, err := s.managedSettings(cfg); err != nil {
-			return err
+		// The running worker already verified its executable and enrollment.
+		// Only the selected provider, endpoint, and credential binding matter for this request.
+		live, err := parseSettings(cfg.Data)
+		auth := map[string]any{"command": s.Active.Command, "args": []any{"--credential"}}
+		binding := map[string]any{"base_url": s.Active.BaseURL, "auth": auth}
+		if err != nil || live["model_provider"] != providerID || !matchesFields(providerValues(live), binding) {
+			return conflict
 		}
 		if err := validInputs(s.Active.BaseURL, s.Active.Model, s.Active.Key); err != nil {
 			return err

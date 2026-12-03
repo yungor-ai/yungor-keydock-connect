@@ -65,7 +65,7 @@ func TestMCPConfigAndNeighborPreservation(t *testing.T) {
 	// Tampering with the managed MCP server must be detected as a conflict.
 	tampered := strings.Replace(raw, `args = ["--mcp"]`, `args = ["--other"]`, 1)
 	mustWrite(t, path, tampered)
-	if _, _, err := store.imageProfile(home, dir); !errors.Is(err, conflict) {
+	if err := store.apply(home, dir, gateway, "gpt-6.2-sol", "secret-token"); !errors.Is(err, conflict) {
 		t.Fatalf("expected conflict on MCP edit, got %v", err)
 	}
 	mustWrite(t, path, raw)
@@ -221,7 +221,7 @@ func TestV0414TimeoutUpgradeAndRestore(t *testing.T) {
 		path := filepath.Join(home, "config.toml")
 		exe, _ := store.executable()
 		old := revision{Model: "gpt-6.2-sol", BaseURL: gateway, Key: "old-key", Command: exe}
-		oldConfig, err := old.render(nil)
+		oldConfig, err := old.render(nil, nil)
 		if err != nil {
 			t.Fatal(err)
 		}

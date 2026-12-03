@@ -260,6 +260,7 @@ func (store storage) writeModel(home, dir, base, model, key string, explicit boo
 			return err
 		}
 		rev := revision{MCPConfigVersion: currentMCPConfigVersion, BaseURL: base, Model: model, Key: key, Command: exe, PreferredModel: explicit}
+		var previousRegistration map[string]any
 		if !explicit && s.Active != nil && strings.TrimRight(s.Active.BaseURL, "/") == strings.TrimRight(base, "/") {
 			live, err := parseSettings(cfg.Data)
 			if err != nil {
@@ -269,15 +270,22 @@ func (store storage) writeModel(home, dir, base, model, key string, explicit boo
 			if validValue(model) && (model != s.Active.Model || s.Active.PreferredModel) {
 				rev.Model, rev.PreferredModel = model, true
 			}
+			// Options such as approvals and headers belong to this registration.
+			if s.Active.Command == exe {
+				previousRegistration = live
+			}
 		}
+		// A reconnect to the same registration can preserve the full TOML
+		// text, including user comments, inline tables and per-tool options.
+		sameRegistration := s.Active != nil && s.Active.MCP && s.Active.MCPConfigVersion == currentMCPConfigVersion && s.Active.BaseURL == base && s.Active.Command == exe
 		var data []byte
-		if explicit {
+		if explicit || sameRegistration {
 			rev.MCP = s.Active.MCP
 			rev.MCPConfigVersion = s.Active.MCPConfigVersion
 			rev.ImageInstructions = s.Active.ImageInstructions
 			data, err = renderModel(cfg.Data, rev.Model)
 		} else {
-			data, err = rev.render(baseline.Data)
+			data, err = rev.render(baseline.Data, previousRegistration)
 		}
 		if err != nil {
 			return err

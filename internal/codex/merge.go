@@ -16,14 +16,40 @@ func parseSettings(data []byte) (map[string]any, error) {
 	return doc, err
 }
 
-func providerValues(doc map[string]any) any {
+func providerValues(doc map[string]any) map[string]any {
 	providers, _ := doc["model_providers"].(map[string]any)
-	return providers[providerID]
+	provider, _ := providers[providerID].(map[string]any)
+	return provider
 }
 
-func mcpValues(doc map[string]any) any {
+func mcpValues(doc map[string]any) map[string]any {
 	servers, _ := doc["mcp_servers"].(map[string]any)
-	return servers[providerID]
+	server, _ := servers[providerID].(map[string]any)
+	return server
+}
+
+// Compare only the keys Connect wrote. Other settings belong to Codex or the user.
+func matchesFields(live, owned map[string]any) bool {
+	for key, expected := range owned {
+		value := live[key]
+		if table, ok := expected.(map[string]any); ok {
+			actual, ok := value.(map[string]any)
+			if !ok || !matchesFields(actual, table) {
+				return false
+			}
+			continue
+		}
+		// Codex may store a duration as 360.0 instead of 360.
+		if seconds, ok := expected.(int64); ok && key == "tool_timeout_sec" {
+			if duration, ok := value.(float64); ok && duration == float64(seconds) {
+				continue
+			}
+		}
+		if !reflect.DeepEqual(value, expected) {
+			return false
+		}
+	}
+	return true
 }
 
 func keys(n *unstable.Node) []string {
@@ -138,15 +164,15 @@ func (s *state) managedSettings(current snapshot) (map[string]any, error) {
 		return live, nil
 	}
 	rev := *s.Active
-	installed, err := rev.render(nil)
+	installed, err := rev.render(nil, nil)
 	if err != nil {
 		return nil, conflict
 	}
 	ours, err := parseSettings(installed)
-	if err != nil || live["model_provider"] != ours["model_provider"] || !reflect.DeepEqual(providerValues(live), providerValues(ours)) {
+	if err != nil || live["model_provider"] != ours["model_provider"] || !matchesFields(providerValues(live), providerValues(ours)) {
 		return nil, conflict
 	}
-	if s.Active.MCP && !reflect.DeepEqual(mcpValues(live), mcpValues(ours)) {
+	if s.Active.MCP && !matchesFields(mcpValues(live), mcpValues(ours)) {
 		return nil, conflict
 	}
 	return live, nil
