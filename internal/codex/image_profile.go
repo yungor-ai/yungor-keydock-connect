@@ -19,7 +19,7 @@ func (store storage) imageProfile(home, dir string) (string, string, error) {
 		if err != nil {
 			return err
 		}
-		if s == nil || s.Active == nil {
+		if s == nil || s.Active == nil || !s.Active.MCP {
 			return profileMismatch
 		}
 		executable, err := store.executable()

@@ -1,0 +1,212 @@
+package codex
+
+import (
+	"errors"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/pelletier/go-toml/v2"
+)
+
+func TestMCPConfigAndNeighborPreservation(t *testing.T) {
+	store, home, dir := testStore(t), t.TempDir(), t.TempDir()
+	path := filepath.Join(home, "config.toml")
+	const windowsDesktopConfig = "model_reasoning_effort = \"high\"\r\n\r\n" +
+		"[marketplaces.openai-bundled]\r\n" +
+		"source_type = \"local\"\r\n" +
+		"source = '\\\\?\\C:\\Users\\Administrator\\.codex\\.tmp\\bundled-marketplaces\\openai-bundled'\r\n\r\n" +
+		"[mcp_servers.node_repl]\r\n" +
+		"args = []\r\n" +
+		"command = 'C:\\Users\\Administrator\\AppData\\Local\\OpenAI\\Codex\\bin\\node_repl.exe'\r\n\r\n" +
+		"[mcp_servers.node_repl.env]\r\n" +
+		"CODEX_HOME = 'C:\\Users\\Administrator\\.codex'\r\n\r\n" +
+		"[windows]\r\n" +
+		"sandbox = \"elevated\"\r\n"
+	mustWrite(t, path, windowsDesktopConfig)
+
+	if err := store.apply(home, dir, gateway, "gpt-6.2-sol", "secret-token"); err != nil {
+		t.Fatal(err)
+	}
+	raw := read(t, path)
+	if strings.Contains(raw, "developer_instructions") || strings.Contains(raw, "--imagegen") {
+		t.Fatalf("unexpected prompt injection in config:\n%s", raw)
+	}
+	if strings.Contains(raw, "secret-token") {
+		t.Fatal("config leaked secret")
+	}
+
+	var parsed struct {
+		Model      string `toml:"model"`
+		Provider   string `toml:"model_provider"`
+		MCPServers map[string]struct {
+			Command string   `toml:"command"`
+			Args    []string `toml:"args"`
+			EnvVars []string `toml:"env_vars"`
+		} `toml:"mcp_servers"`
+		Windows struct {
+			Sandbox string `toml:"sandbox"`
+		} `toml:"windows"`
+	}
+	if err := toml.Unmarshal([]byte(raw), &parsed); err != nil {
+		t.Fatal(err)
+	}
+	exe, _ := store.executable()
+	mcp := parsed.MCPServers[providerID]
+	if mcp.Command != exe || len(mcp.Args) != 1 || mcp.Args[0] != "--mcp" || len(mcp.EnvVars) != 1 || mcp.EnvVars[0] != "CODEX_HOME" {
+		t.Fatalf("unexpected MCP server config: %+v", mcp)
+	}
+	if parsed.MCPServers["node_repl"].Command == "" || parsed.Windows.Sandbox != "elevated" {
+		t.Fatal("existing MCP server or Windows sandbox setting lost")
+	}
+
+	// Tampering with the managed MCP server must be detected as a conflict.
+	tampered := strings.Replace(raw, `args = ["--mcp"]`, `args = ["--other"]`, 1)
+	mustWrite(t, path, tampered)
+	if _, _, err := store.imageProfile(home, dir); !errors.Is(err, conflict) {
+		t.Fatalf("expected conflict on MCP edit, got %v", err)
+	}
+	mustWrite(t, path, raw)
+
+	if err := store.restore(home, dir); err != nil {
+		t.Fatal(err)
+	}
+	if got := read(t, path); got != windowsDesktopConfig {
+		t.Fatalf("restore changed original config:\ngot:\n%s\nwant:\n%s", got, windowsDesktopConfig)
+	}
+}
+
+func TestInlineMCPAndCollision(t *testing.T) {
+	store, home, dir := testStore(t), t.TempDir(), t.TempDir()
+	path := filepath.Join(home, "config.toml")
+	const original = "mcp_servers = { existing = { command = 'helper' } }\n"
+	mustWrite(t, path, original)
+	if err := store.apply(home, dir, gateway, "gpt-6.2-sol", "secret-token"); err != nil {
+		t.Fatal(err)
+	}
+	if got := read(t, path); !strings.Contains(got, "existing = { command = 'helper' }") || !strings.Contains(got, `--mcp`) {
+		t.Fatalf("inline MCP merge failed: %s", got)
+	}
+	if err := store.restore(home, dir); err != nil {
+		t.Fatal(err)
+	}
+	if got := read(t, path); !strings.Contains(got, "existing = { command = 'helper' }") || strings.Contains(got, providerID) {
+		t.Fatalf("inline MCP restore failed: %s", got)
+	}
+
+	const collision = "[mcp_servers.keydock-connect]\ncommand = 'user-owned'\n"
+	mustWrite(t, path, collision)
+	if err := store.apply(home, dir, gateway, "gpt-6.2-sol", "secret-token"); err == nil || read(t, path) != collision {
+		t.Fatal("foreign MCP server overwritten")
+	}
+}
+
+func TestV0413ImageInstructionCleanupOnUpgradeAndRestore(t *testing.T) {
+	const v0413Injection = "While KeyDock is the active Codex provider, handle image generation and editing requests in the imagegen skill's API CLI mode selected by the user."
+	for _, hasUserInstructions := range []bool{false, true} {
+		for _, upgradeViaApply := range []bool{true, false} {
+			store, home, dir := testStore(t), t.TempDir(), t.TempDir()
+			path := filepath.Join(home, "config.toml")
+			exe, _ := store.executable()
+
+			var orig string
+			var injected string
+			var fullInstructions string
+			if hasUserInstructions {
+				orig = "developer_instructions = 'Keep project rules.'\n"
+				injected = "\n\n" + v0413Injection
+				fullInstructions = "Keep project rules." + injected
+			} else {
+				orig = ""
+				injected = v0413Injection
+				fullInstructions = v0413Injection
+			}
+
+			v0413Config := "model = \"gpt-6.2-sol\"\n" +
+				"model_provider = \"keydock-connect\"\n" +
+				"developer_instructions = " + quoted(fullInstructions) + "\n\n" +
+				"[model_providers.keydock-connect]\n" +
+				"name = \"KeyDock\"\n" +
+				"base_url = " + quoted(gateway) + "\n" +
+				"wire_api = \"responses\"\n" +
+				"[model_providers.keydock-connect.auth]\n" +
+				"command = " + quoted(exe) + "\n" +
+				"args = [\"--credential\"]\n"
+			mustWrite(t, path, v0413Config)
+			initialSnap, err := readSnapshot(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var origSnap snapshot
+			if orig != "" {
+				origSnap = snapshot{Present: true, Data: []byte(orig), Mode: 0600}
+			}
+			legacyState := state{
+				Version:  1,
+				Home:     home,
+				Original: origSnap,
+				Active: &revision{
+					Digest:            initialSnap.digest(),
+					Key:               "old-key",
+					BaseURL:           gateway,
+					Model:             "gpt-6.2-sol",
+					Command:           exe,
+					MCP:               false,
+					ImageInstructions: injected,
+				},
+			}
+			if err := store.save(dir, &legacyState); err != nil {
+				t.Fatal(err)
+			}
+
+			// Simulate Codex Desktop adding Windows sandbox & MCP entries after v0.4.13 ran.
+			const desktopAdditions = "\n[windows]\nsandbox = \"elevated\"\n\n[mcp_servers.node_repl]\ncommand = 'node_repl.exe'\nargs = []\n"
+			mustWrite(t, path, v0413Config+desktopAdditions)
+
+			// v0.4.14 requires resync before reporting ready or serving MCP credentials.
+			if store.matches(home, dir, gateway, "gpt-6.2-sol", "old-key") {
+				t.Fatal("v0.4.13 profile without MCP reported up to date")
+			}
+			if _, _, err := store.imageProfile(home, dir); !errors.Is(err, profileMismatch) {
+				t.Fatalf("expected profileMismatch before v0.4.14 resync, got %v", err)
+			}
+
+			if upgradeViaApply {
+				if err := store.apply(home, dir, gateway, "gpt-6.2-sol", "new-key"); err != nil {
+					t.Fatalf("upgrade apply failed: %v", err)
+				}
+				upgraded := read(t, path)
+				if strings.Contains(upgraded, v0413Injection) {
+					t.Fatalf("v0.4.13 developer_instructions survived upgrade:\n%s", upgraded)
+				}
+				if hasUserInstructions && !strings.Contains(upgraded, "Keep project rules.") {
+					t.Fatalf("user developer_instructions lost during upgrade:\n%s", upgraded)
+				}
+				if !hasUserInstructions && strings.Contains(upgraded, "developer_instructions") {
+					t.Fatalf("empty developer_instructions key remained:\n%s", upgraded)
+				}
+				if !strings.Contains(upgraded, "[mcp_servers.keydock-connect]") || !strings.Contains(upgraded, `sandbox = "elevated"`) || !strings.Contains(upgraded, "[mcp_servers.node_repl]") {
+					t.Fatalf("missing MCP or desktop settings after upgrade:\n%s", upgraded)
+				}
+				base, key, err := store.imageProfile(home, dir)
+				if err != nil || base != gateway || key != "new-key" {
+					t.Fatalf("imageProfile after upgrade failed: %v", err)
+				}
+			}
+
+			if err := store.restore(home, dir); err != nil {
+				t.Fatalf("restore failed: %v", err)
+			}
+			restored := read(t, path)
+			if strings.Contains(restored, v0413Injection) || strings.Contains(restored, providerID) {
+				t.Fatalf("managed state survived restore:\n%s", restored)
+			}
+			if hasUserInstructions && !strings.Contains(restored, "Keep project rules.") {
+				t.Fatalf("user developer_instructions lost on restore:\n%s", restored)
+			}
+			if !strings.Contains(restored, `sandbox = "elevated"`) || !strings.Contains(restored, "[mcp_servers.node_repl]") {
+				t.Fatalf("desktop additions lost on restore:\n%s", restored)
+			}
+		}
+	}
+}

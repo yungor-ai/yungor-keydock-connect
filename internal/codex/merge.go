@@ -21,6 +21,11 @@ func providerValues(doc map[string]any) any {
 	return providers[providerID]
 }
 
+func mcpValues(doc map[string]any) any {
+	servers, _ := doc["mcp_servers"].(map[string]any)
+	return servers[providerID]
+}
+
 func keys(n *unstable.Node) []string {
 	var result []string
 	it := n.Key()
@@ -117,6 +122,10 @@ func inlineProviderEdit(body []byte, n *unstable.Node) (edit, bool) {
 	return edit{}, false
 }
 
+func (s *state) managedSection(section string) bool {
+	return section == "model_providers" || (s.Active != nil && s.Active.MCP && section == "mcp_servers")
+}
+
 func (s *state) managedSettings(current snapshot) (map[string]any, error) {
 	if s.Active == nil || !current.Present {
 		return nil, conflict
@@ -135,6 +144,9 @@ func (s *state) managedSettings(current snapshot) (map[string]any, error) {
 	}
 	ours, err := parseSettings(installed)
 	if err != nil || live["model_provider"] != ours["model_provider"] || !reflect.DeepEqual(providerValues(live), providerValues(ours)) {
+		return nil, conflict
+	}
+	if s.Active.MCP && !reflect.DeepEqual(mcpValues(live), mcpValues(ours)) {
 		return nil, conflict
 	}
 	return live, nil
@@ -166,7 +178,7 @@ func (s *state) unconfigured(current snapshot) (snapshot, error) {
 		switch n.Kind {
 		case unstable.Table, unstable.ArrayTable:
 			table = keys(n)
-			if len(table) >= 2 && table[0] == "model_providers" && table[1] == providerID {
+			if len(table) >= 2 && s.managedSection(table[0]) && table[1] == providerID {
 				edits = append(edits, removeHeader(body, n))
 			}
 		case unstable.KeyValue:
@@ -206,9 +218,9 @@ func (s *state) unconfigured(current snapshot) (snapshot, error) {
 				} else {
 					edits = append(edits, removeExpression(body, int(expr.Offset), int(expr.Offset+expr.Length)))
 				}
-			} else if len(path) >= 2 && path[0] == "model_providers" && path[1] == providerID {
+			} else if len(path) >= 2 && s.managedSection(path[0]) && path[1] == providerID {
 				edits = append(edits, removeExpression(body, int(expr.Offset), int(expr.Offset+expr.Length)))
-			} else if len(path) == 1 && path[0] == "model_providers" && n.Value().Kind == unstable.InlineTable {
+			} else if len(path) == 1 && s.managedSection(path[0]) && n.Value().Kind == unstable.InlineTable {
 				e, ok := inlineProviderEdit(body, n.Value())
 				if !ok {
 					return snapshot{}, conflict
@@ -246,6 +258,11 @@ func (s *state) unconfigured(current snapshot) (snapshot, error) {
 	}
 	providers, _ := live["model_providers"].(map[string]any)
 	delete(providers, providerID)
+	var servers map[string]any
+	if s.Active.MCP {
+		servers, _ = live["mcp_servers"].(map[string]any)
+		delete(servers, providerID)
+	}
 	back, err := parseSettings(result)
 	if err != nil {
 		return snapshot{}, conflict
@@ -253,6 +270,11 @@ func (s *state) unconfigured(current snapshot) (snapshot, error) {
 	if len(providers) == 0 {
 		if _, present := back["model_providers"]; !present {
 			delete(live, "model_providers")
+		}
+	}
+	if s.Active.MCP && len(servers) == 0 {
+		if _, present := back["mcp_servers"]; !present {
+			delete(live, "mcp_servers")
 		}
 	}
 	if !reflect.DeepEqual(live, back) {

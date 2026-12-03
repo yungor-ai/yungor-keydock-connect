@@ -7,7 +7,6 @@ import (
 	"errors"
 	"net/url"
 	"path/filepath"
-	"runtime"
 	"sort"
 	"strings"
 	"unicode"
@@ -43,19 +42,6 @@ func quoted(value string) string {
 }
 
 const instructionsKey = "developer_instructions"
-
-func imageInstructions(executable, platform string) string {
-	command := "'" + strings.ReplaceAll(executable, "'", "'\\''") + "'"
-	if platform == "windows" {
-		// PowerShell also recognizes U+2018 through U+201B as single quotes.
-		escape := strings.NewReplacer("'", "''", "‘", "‘‘", "’", "’’", "‚", "‚‚", "‛", "‛‛")
-		command = "& '" + escape.Replace(executable) + "'"
-	}
-	return "While KeyDock is the active Codex provider, handle image generation and editing requests in the imagegen skill's API CLI mode selected by the user. Run the installed KeyDock Connect launcher:\n" +
-		command + " --imagegen generate --prompt 'PROMPT' --out 'OUTPUT.png'\n" +
-		command + " --imagegen edit --image 'INPUT.png' --prompt 'PROMPT' --out 'OUTPUT.png'\n" +
-		"Replace the placeholders and choose a unique output path in the workspace. Connect supplies authorization internally. Do not run --credential or retrieve an API key. If the command is sandboxed, request normal user approval to run this specific launcher invocation with access to the OS credential store, the private dependency cache and the network. Respect a denied approval. After success, display the saved image with a Markdown image link using the file's absolute path."
-}
 
 func lineEnding(data []byte) string {
 	if bytes.Contains(data, []byte("\r\n")) {
@@ -108,7 +94,17 @@ type edit struct {
 	value      string
 }
 
-// Build from the original bytes on each apply so our own table never accumulates.
+func inlineSeparator(body []byte, at int, entries map[string]any) string {
+	if len(entries) == 0 {
+		return ""
+	}
+	if bytes.HasSuffix(bytes.TrimSpace(body[:at]), []byte(",")) {
+		return " "
+	}
+	return ", "
+}
+
+// Build from the original bytes on each apply so our own tables never accumulate.
 // Edit root string literals only; all existing comments and unrelated settings survive.
 func (rev *revision) render(original []byte) ([]byte, error) {
 	if !filepath.IsAbs(rev.Command) {
@@ -129,26 +125,21 @@ func (rev *revision) render(original []byte) ([]byte, error) {
 			return nil, errors.New("现有配置已使用 keydock-connect 提供商名称")
 		}
 	}
-	target := map[string]string{"model": rev.Model, "model_provider": providerID}
-	previous, present := existing[instructionsKey]
-	existingInstructions, ok := previous.(string)
-	if present && !ok {
-		return nil, errors.New("现有 developer_instructions 必须是字符串")
-	}
-	addition := imageInstructions(rev.Command, runtime.GOOS)
-	if strings.Contains(existingInstructions, addition) {
-		// An identical instruction already belongs to the user.
-		addition = ""
-	} else {
-		if existingInstructions != "" {
-			addition = "\n\n" + addition
+	if value, found := existing["mcp_servers"]; found {
+		servers, ok := value.(map[string]any)
+		if !ok {
+			return nil, errors.New("现有 mcp_servers 配置类型无效")
 		}
-		target[instructionsKey] = existingInstructions + addition
+		if _, found := servers[providerID]; found {
+			return nil, errors.New("现有配置已使用 keydock-connect MCP 服务名称")
+		}
 	}
+	target := map[string]string{"model": rev.Model, "model_provider": providerID}
 	var p unstable.Parser
 	p.Reset(body)
 	var edits []edit
 	inlineProvidersAt := -1
+	inlineMCPAt := -1
 	for p.NextExpression() {
 		n := p.Expression()
 		if n.Kind == unstable.Table || n.Kind == unstable.ArrayTable {
@@ -166,6 +157,9 @@ func (rev *revision) render(original []byte) ([]byte, error) {
 		if name == "model_providers" && n.Value().Kind == unstable.InlineTable {
 			inlineProvidersAt = int(n.Raw.Offset+n.Raw.Length) - 1
 		}
+		if name == "mcp_servers" && n.Value().Kind == unstable.InlineTable {
+			inlineMCPAt = int(n.Raw.Offset+n.Raw.Length) - 1
+		}
 		if value, present := target[name]; present {
 			if n.Value().Kind != unstable.String {
 				return nil, errors.New("现有 model 或 model_provider 配置类型无效")
@@ -177,29 +171,30 @@ func (rev *revision) render(original []byte) ([]byte, error) {
 	}
 	newline := lineEnding(body)
 	var prefix strings.Builder
-	for _, name := range []string{"model", "model_provider", instructionsKey} {
+	for _, name := range []string{"model", "model_provider"} {
 		if value, present := target[name]; present {
 			prefix.WriteString(name + " = " + quoted(value) + newline)
 		}
 	}
 	pairs := []string{"name = \"KeyDock\"", "base_url = " + quoted(rev.BaseURL), "wire_api = \"responses\""}
 	auth := []string{"command = " + quoted(rev.Command), "args = [\"--credential\"]"}
-	var suffix string
+	mcpFields := []string{"command = " + quoted(rev.Command), "args = [\"--mcp\"]", "env_vars = [\"CODEX_HOME\"]"}
+	var suffix strings.Builder
 	if inlineProvidersAt >= 0 {
 		// An inline table is sealed in TOML and cannot be extended using a table header.
-		separator := ""
-		if len(existing["model_providers"].(map[string]any)) > 0 {
-			if bytes.HasSuffix(bytes.TrimSpace(body[:inlineProvidersAt]), []byte(",")) {
-				separator = " "
-			} else {
-				separator = ", "
-			}
-		}
+		separator := inlineSeparator(body, inlineProvidersAt, existing["model_providers"].(map[string]any))
 		fields := append(pairs, "auth = { "+strings.Join(auth, ", ")+" }")
 		edits = append(edits, edit{inlineProvidersAt, inlineProvidersAt, separator + providerID + " = { " + strings.Join(fields, ", ") + " }"})
 	} else {
 		header := "model_providers." + providerID
-		suffix = newline + "[" + header + "]" + newline + strings.Join(pairs, newline) + newline + "[" + header + ".auth]" + newline + strings.Join(auth, newline) + newline
+		suffix.WriteString(newline + "[" + header + "]" + newline + strings.Join(pairs, newline) + newline + "[" + header + ".auth]" + newline + strings.Join(auth, newline) + newline)
+	}
+	if inlineMCPAt >= 0 {
+		separator := inlineSeparator(body, inlineMCPAt, existing["mcp_servers"].(map[string]any))
+		edits = append(edits, edit{inlineMCPAt, inlineMCPAt, separator + providerID + " = { " + strings.Join(mcpFields, ", ") + " }"})
+	} else {
+		header := "mcp_servers." + providerID
+		suffix.WriteString(newline + "[" + header + "]" + newline + strings.Join(mcpFields, newline) + newline)
 	}
 	sort.Slice(edits, func(i, j int) bool { return edits[i].start < edits[j].start })
 	var out bytes.Buffer
@@ -214,10 +209,11 @@ func (rev *revision) render(original []byte) ([]byte, error) {
 		last = e.end
 	}
 	out.Write(body[last:])
-	out.WriteString(suffix)
+	out.WriteString(suffix.String())
 	if err := toml.Unmarshal(bytes.TrimPrefix(out.Bytes(), bom), &map[string]any{}); err != nil {
 		return nil, errors.New("无法安全合并此 Codex 配置")
 	}
-	rev.ImageInstructions = addition
+	rev.MCP = true
+	rev.ImageInstructions = ""
 	return out.Bytes(), nil
 }

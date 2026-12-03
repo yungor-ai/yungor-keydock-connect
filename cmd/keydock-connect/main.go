@@ -12,10 +12,11 @@ import (
 	"runtime"
 	"time"
 
+	keydockconnect "github.com/yungor-ai/yungor-keydock-connect"
 	"github.com/yungor-ai/yungor-keydock-connect/internal/codex"
 	"github.com/yungor-ai/yungor-keydock-connect/internal/desktop"
 	"github.com/yungor-ai/yungor-keydock-connect/internal/diagnostics"
-	"github.com/yungor-ai/yungor-keydock-connect/internal/imagegen"
+	"github.com/yungor-ai/yungor-keydock-connect/internal/imagemcp"
 	"github.com/yungor-ai/yungor-keydock-connect/internal/proxy"
 )
 
@@ -57,18 +58,12 @@ func run(args []string) error {
 		}
 		home = filepath.Join(user, ".codex")
 	}
-	if len(args) > 0 && args[0] == "--imagegen" {
-		base, key, err := codex.ImageProfile(home, stateDir)
-		if err != nil {
-			return err
-		}
-		exe, err := os.Executable()
-		if err != nil {
-			return err
-		}
+	if len(args) == 1 && args[0] == "--mcp" {
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 		defer stop()
-		return imagegen.Run(ctx, home, stateDir, exe, base, key, args[1:])
+		return imagemcp.Serve(ctx, os.Stdin, os.Stdout, keydockconnect.Version(), func() (string, string, error) {
+			return codex.ImageProfile(home, stateDir)
+		})
 	}
 	uninstall := len(args) == 1 && args[0] == "--prepare-uninstall"
 	if len(args) > 0 && !uninstall {

@@ -75,7 +75,8 @@ type revision struct {
 	Key                     string
 	BaseURL, Model, Command string
 	PreferredModel          bool   `json:"PreferredModel,omitempty"`
-	ImageInstructions       string `json:"ImageInstructions,omitempty"` // Exact text added, including its separator.
+	MCP                     bool   `json:"MCP,omitempty"`
+	ImageInstructions       string `json:"ImageInstructions,omitempty"` // Retained only to remove v0.4.13 instructions on upgrade or restore.
 }
 
 type pending struct {
@@ -103,7 +104,7 @@ func (s *state) expected() string {
 }
 
 func (s *state) matchesProfile(base, key, executable string) bool {
-	return s != nil && s.Active != nil && s.Active.Key == key && s.Active.BaseURL == base && s.Active.Command == executable
+	return s != nil && s.Active != nil && s.Active.MCP && s.Active.Key == key && s.Active.BaseURL == base && s.Active.Command == executable
 }
 
 type storage struct {
@@ -270,6 +271,7 @@ func (store storage) writeModel(home, dir, base, model, key string, explicit boo
 		}
 		var data []byte
 		if explicit {
+			rev.MCP = s.Active.MCP
 			rev.ImageInstructions = s.Active.ImageInstructions
 			data, err = renderModel(cfg.Data, rev.Model)
 		} else {

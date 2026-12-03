@@ -52,8 +52,8 @@ func TestInstalledCodexWithLocalGateway(t *testing.T) {
 			return
 		}
 		body, err := io.ReadAll(r.Body)
-		if err != nil || !bytes.Contains(body, []byte("--imagegen generate")) || !bytes.Contains(body, []byte("--imagegen edit")) {
-			http.Error(w, "Codex omitted the configured image CLI instructions", http.StatusUnprocessableEntity)
+		if err != nil || bytes.Contains(body, []byte("--imagegen")) || !bytes.Contains(body, []byte("generate_image")) || !bytes.Contains(body, []byte("edit_image")) {
+			http.Error(w, "Codex request missed MCP image tools or retained CLI instructions", http.StatusUnprocessableEntity)
 			return
 		}
 		requests.Add(1)
@@ -99,7 +99,19 @@ func TestInstalledCodexWithLocalGateway(t *testing.T) {
 		t.Fatal(err)
 	}
 	helper := filepath.Join(dir, "Synthetic Connect")
-	if err := os.WriteFile(helper, []byte("#!/bin/sh\n[ \"$#\" = 1 ] && [ \"$1\" = --credential ] || exit 2\nprintf '%s\\n' "+secret+"\n"), 0700); err != nil {
+	script := "#!/bin/sh\n" +
+		"if [ \"$#\" = 1 ] && [ \"$1\" = --credential ]; then printf '%s\\n' " + secret + "; exit 0; fi\n" +
+		"[ \"$#\" = 1 ] && [ \"$1\" = --mcp ] || exit 2\n" +
+		"while IFS= read -r line; do\n" +
+		"  id=$(printf '%s' \"$line\" | sed -n 's/.*\"id\":[[:space:]]*\\([^,}]*\\).*/\\1/p')\n" +
+		"  [ -n \"$id\" ] || continue\n" +
+		"  case \"$line\" in\n" +
+		"    *'\"initialize\"'*) printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"keydock-connect\",\"version\":\"test\"}}}\\n' \"$id\" ;;\n" +
+		"    *'\"tools/list\"'*) printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"tools\":[{\"name\":\"generate_image\",\"description\":\"gen\",\"inputSchema\":{\"type\":\"object\"}},{\"name\":\"edit_image\",\"description\":\"edit\",\"inputSchema\":{\"type\":\"object\"}}]}}\\n' \"$id\" ;;\n" +
+		"    *) printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"error\":{\"code\":-32601,\"message\":\"Method not found\"}}\\n' \"$id\" ;;\n" +
+		"  esac\n" +
+		"done\n"
+	if err := os.WriteFile(helper, []byte(script), 0700); err != nil {
 		t.Fatal(err)
 	}
 	store := testStore(t)

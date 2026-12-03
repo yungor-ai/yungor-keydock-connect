@@ -1,4 +1,4 @@
-﻿# This test installs KeyDock Connect in Program Files, exercises Windows DPAPI, and uninstalls it.
+# This test installs KeyDock Connect in Program Files, exercises Windows DPAPI, and uninstalls it.
 # Only run it in a disposable hosted Windows job.
 $ErrorActionPreference = 'Stop'
 if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:RUNNER_OS -ne 'Windows') {
@@ -441,7 +441,11 @@ try {
         [KeyDockWindowProbe]::Child($handle,'label','系统代理未启用') -ne [IntPtr]::Zero -and
         [KeyDockWindowProbe]::Child($handle,'label',$updatedAt) -ne [IntPtr]::Zero
     }
-    Trace-Smoke 'Checking installed DPAPI credential helper'
+    Trace-Smoke 'Checking installed DPAPI credential helper and MCP stdio server'
+    $managedText = $encoding.GetString($managed)
+    if (-not $managedText.Contains('[mcp_servers.keydock-connect]') -or $managedText.Contains('developer_instructions')) {
+        throw 'Managed Codex config missed MCP registration or injected developer_instructions.'
+    }
     $info = New-Object Diagnostics.ProcessStartInfo
     $info.FileName = $exe
     $info.Arguments = '--credential'
@@ -451,6 +455,23 @@ try {
     if (-not $helper.WaitForExit(8000)) { $helper.Kill(); throw 'Credential helper did not exit' }
     if ($helper.ExitCode -ne 0 -or $helper.StandardOutput.ReadToEnd().Trim() -cne $profile.Key) { throw 'Installed credential helper failed.' }
     $helper.Dispose()
+
+    $mcpInfo = New-Object Diagnostics.ProcessStartInfo
+    $mcpInfo.FileName = $exe
+    $mcpInfo.Arguments = '--mcp'
+    $mcpInfo.UseShellExecute = $false
+    $mcpInfo.RedirectStandardInput = $true
+    $mcpInfo.RedirectStandardOutput = $true
+    $mcp = [Diagnostics.Process]::Start($mcpInfo)
+    $mcp.StandardInput.WriteLine('{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}')
+    $mcp.StandardInput.WriteLine('{"jsonrpc":"2.0","id":2,"method":"tools/list"}')
+    $mcp.StandardInput.Close()
+    if (-not $mcp.WaitForExit(8000)) { $mcp.Kill(); throw 'Installed MCP server did not exit on EOF' }
+    $mcpOut = $mcp.StandardOutput.ReadToEnd()
+    if ($mcp.ExitCode -ne 0 -or -not $mcpOut.Contains('"generate_image"') -or -not $mcpOut.Contains('"edit_image"')) {
+        throw 'Installed MCP server failed handshake or tools/list.'
+    }
+    $mcp.Dispose()
 
     $runningAttempt = Invoke-SmokeProcess 'uninstall while app is open' $uninstaller $flags 35
     if ($runningAttempt -eq 0 -or -not (Test-Path $exe)) { throw 'Uninstall must stop while KeyDock Connect is running.' }
