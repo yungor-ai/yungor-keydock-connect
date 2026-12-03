@@ -58,61 +58,163 @@ type rpcError struct {
 	Message string `json:"message"`
 }
 
-// Run processes newline-delimited JSON-RPC 2.0 messages.
-func (s Server) Run(ctx context.Context, in io.Reader, out io.Writer) error {
+const maxActiveImageCalls = 2
+
+type imageCallKey struct{}
+
+type imageCall struct {
+	publishMu sync.Mutex
+	stop      context.CancelFunc
+	cancelled bool // accessed only by the stdio loop
+}
+
+func (c *imageCall) cancel() {
+	c.publishMu.Lock()
+	defer c.publishMu.Unlock()
+	c.cancelled = true
+	c.stop()
+}
+
+// commitImage orders the final filesystem publication against MCP cancellation.
+// Staging and validating image bytes take place outside this critical section.
+func commitImage(ctx context.Context, publish func() error) error {
+	if call, ok := ctx.Value(imageCallKey{}).(*imageCall); ok {
+		call.publishMu.Lock()
+		defer call.publishMu.Unlock()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return publish()
+}
+
+func requestKey(id json.RawMessage) string {
+	var value string
+	if len(id) > 0 && id[0] == '"' && json.Unmarshal(id, &value) == nil {
+		return "s:" + value
+	}
+	return string(id)
+}
+
+type rpcFrame struct {
+	data []byte
+	err  error
+}
+
+func readRPCFrames(ctx context.Context, in io.Reader, frames chan<- rpcFrame) {
 	reader := bufio.NewReaderSize(in, 64*1024)
-	var writeMu sync.Mutex
+	for {
+		data, err := readFrame(reader, maxRPCFrameBytes)
+		select {
+		case frames <- rpcFrame{data, err}:
+		case <-ctx.Done():
+			return
+		}
+		if err != nil {
+			return
+		}
+	}
+}
+
+// Run processes newline-delimited JSON-RPC 2.0 messages. Only the session
+// loop writes responses. A bounded number of tool workers keep stdin
+// available for cancellation and pings during long gateway requests.
+func (s Server) Run(ctx context.Context, in io.Reader, out io.Writer) error {
+	session, closeSession := context.WithCancel(ctx)
+	frames := make(chan rpcFrame)
+	go readRPCFrames(session, in, frames)
+	active := make(map[string]*imageCall)
+	completed := make(chan rpcResponse, maxActiveImageCalls)
+	var workers sync.WaitGroup
+	defer func() {
+		for _, call := range active {
+			call.cancel()
+		}
+		closeSession()
+		if closer, ok := in.(io.Closer); ok {
+			// A silent peer can leave the frame reader blocked on session shutdown.
+			_ = closer.Close()
+		}
+		workers.Wait()
+	}()
+
+	encoder := json.NewEncoder(out)
 	send := func(resp rpcResponse) error {
 		resp.JSONRPC = "2.0"
 		if len(resp.ID) == 0 {
 			resp.ID = json.RawMessage("null")
 		}
-		encoded, err := json.Marshal(resp)
-		if err != nil {
-			return err
-		}
-		encoded = append(encoded, '\n')
-		writeMu.Lock()
-		defer writeMu.Unlock()
-		_, err = out.Write(encoded)
-		return err
+		return encoder.Encode(resp)
 	}
 
 	for {
-		if ctx.Err() != nil {
+		select {
+		case <-ctx.Done():
 			return ctx.Err()
-		}
-		line, err := readFrame(reader, maxRPCFrameBytes)
-		if errors.Is(err, io.EOF) {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		line = bytes.TrimSpace(line)
-		if len(line) == 0 {
-			continue
-		}
-		var req rpcRequest
-		if err := json.Unmarshal(line, &req); err != nil {
-			if err := send(rpcResponse{Error: &rpcError{Code: -32700, Message: "Parse error"}}); err != nil {
+		case resp := <-completed:
+			key := requestKey(resp.ID)
+			call := active[key]
+			delete(active, key)
+			call.stop()
+			if !call.cancelled {
+				if err := send(resp); err != nil {
+					return err
+				}
+			}
+		case frame := <-frames:
+			if errors.Is(frame.err, io.EOF) {
+				return nil
+			}
+			if frame.err != nil {
+				return frame.err
+			}
+			line := bytes.TrimSpace(frame.data)
+			if len(line) == 0 {
+				continue
+			}
+			var req rpcRequest
+			if err := json.Unmarshal(line, &req); err != nil {
+				if err := send(rpcResponse{Error: &rpcError{Code: -32700, Message: "Parse error"}}); err != nil {
+					return err
+				}
+				continue
+			}
+			if len(req.ID) == 0 {
+				if req.JSONRPC == "2.0" && req.Method == "notifications/cancelled" {
+					var params struct {
+						RequestID json.RawMessage `json:"requestId"`
+					}
+					if json.Unmarshal(req.Params, &params) == nil {
+						if call := active[requestKey(params.RequestID)]; call != nil {
+							call.cancel()
+						}
+					}
+				}
+				continue
+			}
+			key := requestKey(req.ID)
+			resp := rpcResponse{ID: req.ID}
+			switch {
+			case req.JSONRPC != "2.0" || req.Method == "" || active[key] != nil:
+				resp.Error = &rpcError{Code: -32600, Message: "Invalid or duplicate request"}
+			case req.Method != "tools/call":
+				resp.Result, resp.Error = s.dispatch(session, req.Method, req.Params)
+			case len(active) >= maxActiveImageCalls:
+				resp.Result = toolError("正在处理其他生图任务，请稍后重试", "")
+			default:
+				callCtx, stop := context.WithTimeout(session, imageRequestTimeout)
+				call := &imageCall{stop: stop}
+				active[key] = call
+				callCtx = context.WithValue(callCtx, imageCallKey{}, call)
+				workers.Go(func() {
+					resp.Result, resp.Error = s.dispatch(callCtx, req.Method, req.Params)
+					completed <- resp
+				})
+				continue
+			}
+			if err := send(resp); err != nil {
 				return err
 			}
-			continue
-		}
-		// JSON-RPC notifications omit the "id" member and must not receive a reply.
-		if len(req.ID) == 0 {
-			continue
-		}
-		if req.JSONRPC != "2.0" || req.Method == "" {
-			if err := send(rpcResponse{ID: req.ID, Error: &rpcError{Code: -32600, Message: "Invalid Request"}}); err != nil {
-				return err
-			}
-			continue
-		}
-		result, rpcErr := s.dispatch(ctx, req.Method, req.Params)
-		if err := send(rpcResponse{ID: req.ID, Result: result, Error: rpcErr}); err != nil {
-			return err
 		}
 	}
 }
@@ -304,7 +406,7 @@ func toolDefinitions() []map[string]any {
 		},
 		"output_path": map[string]any{
 			"type":        "string",
-			"description": "Destination file path to save the generated image (relative to workspace or absolute).",
+			"description": "New file in the authorized KeyDock image directory. Use a relative name or an absolute path inside that directory. Existing files are preserved.",
 		},
 	}
 	editProps := map[string]any{
@@ -313,11 +415,11 @@ func toolDefinitions() []map[string]any {
 			"items":       map[string]any{"type": "string"},
 			"minItems":    1,
 			"maxItems":    5,
-			"description": "Local file paths of 1 to 5 source images (PNG, JPEG, or WebP) to edit or composite.",
+			"description": "Paths of 1 to 5 source images (PNG, JPEG, or WebP) within the configured KeyDock image directory.",
 		},
 		"mask_path": map[string]any{
 			"type":        "string",
-			"description": "Optional PNG mask file path where transparent pixels mark areas to edit.",
+			"description": "Optional PNG mask within the configured KeyDock image directory. Transparent pixels mark areas to edit.",
 		},
 		"prompt": map[string]any{
 			"type":        "string",
@@ -325,7 +427,7 @@ func toolDefinitions() []map[string]any {
 		},
 		"output_path": map[string]any{
 			"type":        "string",
-			"description": "Destination file path to save the edited image (relative to workspace or absolute).",
+			"description": "New file in the authorized KeyDock image directory. Use a relative name or an absolute path inside that directory. Existing files are preserved.",
 		},
 	}
 	for k, v := range commonOptional {

@@ -61,7 +61,11 @@ func run(args []string) error {
 	if len(args) == 1 && args[0] == "--mcp" {
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 		defer stop()
-		return imagemcp.Serve(ctx, os.Stdin, os.Stdout, keydockconnect.Version(), func() (string, string, error) {
+		workspace, err := imagemcp.SetupWorkspace(filepath.Join(dir, "Yungor", "KeyDockConnectImages"), os.Getenv("KEYDOCK_IMAGE_WORKSPACE"), stateDir, home)
+		if err != nil {
+			return err
+		}
+		return imagemcp.Serve(imagemcp.WithWorkspace(ctx, workspace), os.Stdin, os.Stdout, keydockconnect.Version(), func() (string, string, error) {
 			return codex.ImageProfile(home, stateDir)
 		})
 	}

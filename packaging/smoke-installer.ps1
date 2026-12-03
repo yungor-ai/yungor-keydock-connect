@@ -1,4 +1,4 @@
-# This test installs KeyDock Connect in Program Files, exercises Windows DPAPI, and uninstalls it.
+﻿# This test installs KeyDock Connect in Program Files, exercises Windows DPAPI, and uninstalls it.
 # Only run it in a disposable hosted Windows job.
 $ErrorActionPreference = 'Stop'
 if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:RUNNER_OS -ne 'Windows') {

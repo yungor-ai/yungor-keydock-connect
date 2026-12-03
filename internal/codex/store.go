@@ -76,6 +76,7 @@ type revision struct {
 	BaseURL, Model, Command string
 	PreferredModel          bool   `json:"PreferredModel,omitempty"`
 	MCP                     bool   `json:"MCP,omitempty"`
+	MCPConfigVersion        int    `json:"MCPConfigVersion,omitempty"`
 	ImageInstructions       string `json:"ImageInstructions,omitempty"` // Retained only to remove v0.4.13 instructions on upgrade or restore.
 }
 
@@ -104,7 +105,7 @@ func (s *state) expected() string {
 }
 
 func (s *state) matchesProfile(base, key, executable string) bool {
-	return s != nil && s.Active != nil && s.Active.MCP && s.Active.Key == key && s.Active.BaseURL == base && s.Active.Command == executable
+	return s != nil && s.Active != nil && s.Active.MCP && s.Active.MCPConfigVersion == currentMCPConfigVersion && s.Active.Key == key && s.Active.BaseURL == base && s.Active.Command == executable
 }
 
 type storage struct {
@@ -258,7 +259,7 @@ func (store storage) writeModel(home, dir, base, model, key string, explicit boo
 		if err != nil {
 			return err
 		}
-		rev := revision{BaseURL: base, Model: model, Key: key, Command: exe, PreferredModel: explicit}
+		rev := revision{MCPConfigVersion: currentMCPConfigVersion, BaseURL: base, Model: model, Key: key, Command: exe, PreferredModel: explicit}
 		if !explicit && s.Active != nil && strings.TrimRight(s.Active.BaseURL, "/") == strings.TrimRight(base, "/") {
 			live, err := parseSettings(cfg.Data)
 			if err != nil {
@@ -272,6 +273,7 @@ func (store storage) writeModel(home, dir, base, model, key string, explicit boo
 		var data []byte
 		if explicit {
 			rev.MCP = s.Active.MCP
+			rev.MCPConfigVersion = s.Active.MCPConfigVersion
 			rev.ImageInstructions = s.Active.ImageInstructions
 			data, err = renderModel(cfg.Data, rev.Model)
 		} else {

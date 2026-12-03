@@ -3,6 +3,7 @@ package codex
 import (
 	"errors"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -43,6 +44,7 @@ func TestMCPConfigAndNeighborPreservation(t *testing.T) {
 			Command string   `toml:"command"`
 			Args    []string `toml:"args"`
 			EnvVars []string `toml:"env_vars"`
+			Timeout int      `toml:"tool_timeout_sec"`
 		} `toml:"mcp_servers"`
 		Windows struct {
 			Sandbox string `toml:"sandbox"`
@@ -53,7 +55,7 @@ func TestMCPConfigAndNeighborPreservation(t *testing.T) {
 	}
 	exe, _ := store.executable()
 	mcp := parsed.MCPServers[providerID]
-	if mcp.Command != exe || len(mcp.Args) != 1 || mcp.Args[0] != "--mcp" || len(mcp.EnvVars) != 1 || mcp.EnvVars[0] != "CODEX_HOME" {
+	if mcp.Command != exe || len(mcp.Args) != 1 || mcp.Args[0] != "--mcp" || mcp.Timeout != 360 || !slices.Equal(mcp.EnvVars, []string{"CODEX_HOME", "KEYDOCK_IMAGE_WORKSPACE"}) {
 		t.Fatalf("unexpected MCP server config: %+v", mcp)
 	}
 	if parsed.MCPServers["node_repl"].Command == "" || parsed.Windows.Sandbox != "elevated" {
@@ -207,6 +209,52 @@ func TestV0413ImageInstructionCleanupOnUpgradeAndRestore(t *testing.T) {
 			if !strings.Contains(restored, `sandbox = "elevated"`) || !strings.Contains(restored, "[mcp_servers.node_repl]") {
 				t.Fatalf("desktop additions lost on restore:\n%s", restored)
 			}
+		}
+	}
+}
+
+// The first v0.4.14 build registered the image tools without a client timeout.
+// Its revision may also have acquired unrelated Codex settings since enrollment.
+func TestV0414TimeoutUpgradeAndRestore(t *testing.T) {
+	for _, upgrade := range []bool{false, true} {
+		store, home, dir := testStore(t), t.TempDir(), t.TempDir()
+		path := filepath.Join(home, "config.toml")
+		exe, _ := store.executable()
+		old := revision{Model: "gpt-6.2-sol", BaseURL: gateway, Key: "old-key", Command: exe}
+		oldConfig, err := old.render(nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(oldConfig), "tool_timeout_sec") || !strings.Contains(string(oldConfig), `env_vars = ["CODEX_HOME"]`) {
+			t.Fatalf("invalid legacy fixture: %s", oldConfig)
+		}
+		old.Digest = (snapshot{Present: true, Data: oldConfig, Mode: 0600}).digest()
+		if err := store.save(dir, &state{Version: 1, Home: home, Active: &old}); err != nil {
+			t.Fatal(err)
+		}
+		const extra = "\n[windows]\nsandbox = 'elevated'\n"
+		mustWrite(t, path, string(oldConfig)+extra)
+		if store.matches(home, dir, gateway, old.Model, old.Key) {
+			t.Fatal("previous MCP config reported up to date")
+		}
+		if upgrade {
+			if err := store.apply(home, dir, gateway, old.Model, old.Key); err != nil {
+				t.Fatal(err)
+			}
+			got := read(t, path)
+			if !strings.Contains(got, "tool_timeout_sec = 360") || !strings.Contains(got, "KEYDOCK_IMAGE_WORKSPACE") || !strings.Contains(got, "sandbox = 'elevated'") {
+				t.Fatalf("incorrect migrated config: %s", got)
+			}
+			if !store.matches(home, dir, gateway, old.Model, old.Key) {
+				t.Fatal("migrated profile reported stale")
+			}
+		}
+		if err := store.restore(home, dir); err != nil {
+			t.Fatal(err)
+		}
+		got := read(t, path)
+		if strings.Contains(got, providerID) || !strings.Contains(got, "sandbox = 'elevated'") {
+			t.Fatalf("restore lost part of the original config: %s", got)
 		}
 	}
 }

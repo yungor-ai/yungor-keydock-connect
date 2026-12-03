@@ -12,7 +12,6 @@ import (
 	"net/http"
 	"net/textproto"
 	"net/url"
-	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -82,58 +81,55 @@ func validateEndpointAndKey(base, key string) (*url.URL, error) {
 	return u, nil
 }
 
-func resolveOptions(opts commonOptions, outputPath string) (normalizedOptions, string, error) {
-	trimmedOut := strings.TrimSpace(outputPath)
-	if trimmedOut == "" || strings.ContainsRune(trimmedOut, 0) {
-		return normalizedOptions{}, "", errors.New("请提供有效的图片保存路径 output_path")
-	}
-	absOut, err := filepath.Abs(trimmedOut)
-	if err != nil {
-		return normalizedOptions{}, "", errors.New("无法解析图片保存路径")
-	}
-	if info, err := os.Lstat(absOut); err == nil && !info.Mode().IsRegular() {
-		return normalizedOptions{}, "", errors.New("output_path 已存在且不是普通文件")
-	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return normalizedOptions{}, "", fmt.Errorf("无法检查保存路径: %w", err)
-	}
-
+func resolveOptions(opts commonOptions, outputPath string) (normalizedOptions, error) {
 	model := strings.TrimSpace(opts.Model)
 	if model == "" {
 		model = defaultImageModel
 	}
 	if !validModelID.MatchString(model) {
-		return normalizedOptions{}, "", errors.New("生图模型名称格式无效")
+		return normalizedOptions{}, errors.New("生图模型名称格式无效")
 	}
 
 	size := strings.TrimSpace(opts.Size)
 	if size != "" && !validSize.MatchString(size) {
-		return normalizedOptions{}, "", errors.New("不支持的尺寸格式，请使用 auto 或 WIDTHxHEIGHT")
+		return normalizedOptions{}, errors.New("不支持的尺寸格式，请使用 auto 或 WIDTHxHEIGHT")
 	}
 
 	quality := strings.TrimSpace(opts.Quality)
 	switch quality {
 	case "", "auto", "low", "medium", "high":
 	default:
-		return normalizedOptions{}, "", errors.New("quality 仅支持 auto、low、medium 或 high")
+		return normalizedOptions{}, errors.New("quality 仅支持 auto、low、medium 或 high")
 	}
 
 	background := strings.TrimSpace(opts.Background)
 	switch background {
 	case "", "auto", "opaque", "transparent":
 	default:
-		return normalizedOptions{}, "", errors.New("background 仅支持 auto、opaque 或 transparent")
+		return normalizedOptions{}, errors.New("background 仅支持 auto、opaque 或 transparent")
 	}
 
+	var extensionFormat string
+	switch strings.ToLower(filepath.Ext(outputPath)) {
+	case "":
+	case ".png":
+		extensionFormat = "png"
+	case ".jpg", ".jpeg":
+		extensionFormat = "jpeg"
+	case ".webp":
+		extensionFormat = "webp"
+	default:
+		return normalizedOptions{}, errors.New("output_path 扩展名仅支持 .png、.jpg、.jpeg 或 .webp")
+	}
 	format := strings.ToLower(strings.TrimSpace(opts.OutputFormat))
+	if format != "" && extensionFormat != "" && format != extensionFormat {
+		return normalizedOptions{}, errors.New("output_path 扩展名与 output_format 不一致")
+	}
 	if format == "" {
-		switch strings.ToLower(filepath.Ext(absOut)) {
-		case ".jpg", ".jpeg":
-			format = "jpeg"
-		case ".webp":
-			format = "webp"
-		default:
-			format = "png"
-		}
+		format = extensionFormat
+	}
+	if format == "" {
+		format = "png"
 	}
 	var mimeType string
 	switch format {
@@ -144,7 +140,7 @@ func resolveOptions(opts commonOptions, outputPath string) (normalizedOptions, s
 	case "webp":
 		mimeType = "image/webp"
 	default:
-		return normalizedOptions{}, "", errors.New("output_format 仅支持 png、jpeg 或 webp")
+		return normalizedOptions{}, errors.New("output_format 仅支持 png、jpeg 或 webp")
 	}
 
 	return normalizedOptions{
@@ -154,7 +150,7 @@ func resolveOptions(opts commonOptions, outputPath string) (normalizedOptions, s
 		background:   background,
 		outputFormat: format,
 		mimeType:     mimeType,
-	}, absOut, nil
+	}, nil
 }
 
 func (s Server) generateImage(ctx context.Context, base, key string, args generateArgs) (imageResult, error) {
@@ -166,7 +162,16 @@ func (s Server) generateImage(ctx context.Context, base, key string, args genera
 	if prompt == "" {
 		return imageResult{}, errors.New("prompt 不能为空")
 	}
-	opts, absOut, err := resolveOptions(args.commonOptions, args.OutputPath)
+	workspace, err := openWorkspace(ctx)
+	if err != nil {
+		return imageResult{}, err
+	}
+	defer workspace.root.Close()
+	output, err := workspace.outputPath(args.OutputPath)
+	if err != nil {
+		return imageResult{}, err
+	}
+	opts, err := resolveOptions(args.commonOptions, output)
 	if err != nil {
 		return imageResult{}, err
 	}
@@ -190,11 +195,11 @@ func (s Server) generateImage(ctx context.Context, base, key string, args genera
 		return imageResult{}, errors.New("无法编码生图请求")
 	}
 
-	raw, revised, actualFormat, err := s.doImageRequest(ctx, u.JoinPath("images", "generations"), key, "application/json", bytes.NewReader(body))
+	raw, revised, err := s.doImageRequest(ctx, u.JoinPath("images", "generations"), key, "application/json", bytes.NewReader(body), opts.outputFormat)
 	if err != nil {
 		return imageResult{}, err
 	}
-	return persistImage(absOut, raw, revised, actualFormat, opts.mimeType)
+	return workspace.persistImage(ctx, output, raw, revised, opts.mimeType)
 }
 
 func (s Server) editImage(ctx context.Context, base, key string, args editArgs) (imageResult, error) {
@@ -209,7 +214,16 @@ func (s Server) editImage(ctx context.Context, base, key string, args editArgs) 
 	if len(args.ImagePaths) == 0 || len(args.ImagePaths) > 5 {
 		return imageResult{}, errors.New("image_paths 须包含 1 到 5 张本地图片路径")
 	}
-	opts, absOut, err := resolveOptions(args.commonOptions, args.OutputPath)
+	workspace, err := openWorkspace(ctx)
+	if err != nil {
+		return imageResult{}, err
+	}
+	defer workspace.root.Close()
+	output, err := workspace.outputPath(args.OutputPath)
+	if err != nil {
+		return imageResult{}, err
+	}
+	opts, err := resolveOptions(args.commonOptions, output)
 	if err != nil {
 		return imageResult{}, err
 	}
@@ -237,12 +251,12 @@ func (s Server) editImage(ctx context.Context, base, key string, args editArgs) 
 		imageField = "image[]"
 	}
 	for _, imgPath := range args.ImagePaths {
-		if err := attachImagePart(writer, imageField, imgPath, false); err != nil {
+		if err := attachImagePart(workspace, writer, imageField, imgPath, false); err != nil {
 			return imageResult{}, err
 		}
 	}
 	if strings.TrimSpace(args.MaskPath) != "" {
-		if err := attachImagePart(writer, "mask", args.MaskPath, true); err != nil {
+		if err := attachImagePart(workspace, writer, "mask", args.MaskPath, true); err != nil {
 			return imageResult{}, err
 		}
 	}
@@ -250,28 +264,18 @@ func (s Server) editImage(ctx context.Context, base, key string, args editArgs) 
 		return imageResult{}, errors.New("无法完成改图请求体")
 	}
 
-	raw, revised, actualFormat, err := s.doImageRequest(ctx, u.JoinPath("images", "edits"), key, writer.FormDataContentType(), &formBuf)
+	raw, revised, err := s.doImageRequest(ctx, u.JoinPath("images", "edits"), key, writer.FormDataContentType(), &formBuf, opts.outputFormat)
 	if err != nil {
 		return imageResult{}, err
 	}
-	return persistImage(absOut, raw, revised, actualFormat, opts.mimeType)
+	return workspace.persistImage(ctx, output, raw, revised, opts.mimeType)
 }
 
-func attachImagePart(w *multipart.Writer, field, rawPath string, pngOnly bool) error {
+func attachImagePart(workspace *imageWorkspace, w *multipart.Writer, field, rawPath string, pngOnly bool) error {
 	trimmed := strings.TrimSpace(rawPath)
-	if trimmed == "" || strings.ContainsRune(trimmed, 0) {
-		return errors.New("输入图片路径无效")
-	}
-	info, err := os.Stat(trimmed)
+	f, err := workspace.openInput(trimmed)
 	if err != nil {
-		return fmt.Errorf("无法读取输入图片 %s: %w", filepath.Base(trimmed), err)
-	}
-	if !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > maxInputImageBytes {
-		return fmt.Errorf("输入图片 %s 不是有效的普通文件或超过 50 MiB", filepath.Base(trimmed))
-	}
-	f, err := os.Open(trimmed)
-	if err != nil {
-		return fmt.Errorf("无法打开输入图片 %s: %w", filepath.Base(trimmed), err)
+		return err
 	}
 	defer f.Close()
 
@@ -302,7 +306,7 @@ func attachImagePart(w *multipart.Writer, field, rawPath string, pngOnly bool) e
 	return err
 }
 
-func (s Server) doImageRequest(ctx context.Context, destination *url.URL, key, contentType string, body io.Reader) ([]byte, string, string, error) {
+func (s Server) doImageRequest(ctx context.Context, destination *url.URL, key, contentType string, body io.Reader, requestedFormat string) ([]byte, string, error) {
 	ctx, cancel := context.WithTimeout(ctx, imageRequestTimeout)
 	defer cancel()
 
@@ -315,7 +319,7 @@ func (s Server) doImageRequest(ctx context.Context, destination *url.URL, key, c
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, destination.String(), body)
 	if err != nil {
-		return nil, "", "", errors.New("无法构建生图请求")
+		return nil, "", errors.New("无法构建生图请求")
 	}
 	req.Header.Set("Content-Type", contentType)
 	req.Header.Set("Authorization", "Bearer "+key)
@@ -323,19 +327,19 @@ func (s Server) doImageRequest(ctx context.Context, destination *url.URL, key, c
 	resp, err := client.Do(req)
 	if err != nil {
 		if ctx.Err() != nil {
-			return nil, "", "", ctx.Err()
+			return nil, "", ctx.Err()
 		}
-		return nil, "", "", errors.New("无法连接模型网关，请检查网络连接、代理设置或 TLS 证书")
+		return nil, "", errors.New("无法连接模型网关，请检查网络连接、代理设置或 TLS 证书")
 	}
 	defer resp.Body.Close()
 
 	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBodySize+1))
 	if err != nil || len(respBytes) > maxResponseBodySize {
-		return nil, "", "", errors.New("读取生图响应失败或响应过大")
+		return nil, "", errors.New("读取生图响应失败或响应过大")
 	}
 
 	if resp.StatusCode != http.StatusOK {
-		return nil, "", "", formatAPIError(resp.StatusCode, respBytes)
+		return nil, "", formatAPIError(resp.StatusCode, respBytes)
 	}
 
 	var parsed struct {
@@ -346,13 +350,16 @@ func (s Server) doImageRequest(ctx context.Context, destination *url.URL, key, c
 		} `json:"data"`
 	}
 	if err := json.Unmarshal(respBytes, &parsed); err != nil || len(parsed.Data) == 0 || strings.TrimSpace(parsed.Data[0].B64JSON) == "" {
-		return nil, "", "", errors.New("模型网关未返回有效的图片数据")
+		return nil, "", errors.New("模型网关未返回有效的图片数据")
 	}
 	decoded, err := base64.StdEncoding.DecodeString(strings.TrimSpace(parsed.Data[0].B64JSON))
 	if err != nil || len(decoded) == 0 {
-		return nil, "", "", errors.New("模型网关返回的图片 Base64 无法解码")
+		return nil, "", errors.New("模型网关返回的图片 Base64 无法解码")
 	}
-	return decoded, parsed.Data[0].RevisedPrompt, strings.ToLower(strings.TrimSpace(parsed.OutputFormat)), nil
+	if err := validateGatewayImage(decoded, requestedFormat, parsed.OutputFormat); err != nil {
+		return nil, "", err
+	}
+	return decoded, parsed.Data[0].RevisedPrompt, nil
 }
 
 func formatAPIError(status int, body []byte) error {
@@ -376,56 +383,13 @@ func formatAPIError(status int, body []byte) error {
 	return fmt.Errorf("模型网关返回 HTTP %d", status)
 }
 
-func persistImage(absOut string, data []byte, revisedPrompt, reportedFormat, fallbackMIME string) (imageResult, error) {
-	mimeType := fallbackMIME
-	switch reportedFormat {
-	case "png":
-		mimeType = "image/png"
-	case "jpeg", "jpg":
-		mimeType = "image/jpeg"
-	case "webp":
-		mimeType = "image/webp"
-	default:
-		if detected := http.DetectContentType(data); strings.HasPrefix(detected, "image/") {
-			mimeType = detected
-		}
-	}
-
-	parent := filepath.Dir(absOut)
-	if err := os.MkdirAll(parent, 0755); err != nil {
-		return imageResult{}, fmt.Errorf("无法创建输出目录: %w", err)
-	}
-	if info, err := os.Lstat(absOut); err == nil && !info.Mode().IsRegular() {
-		return imageResult{}, errors.New("output_path 已存在且不是普通文件")
-	}
-	tmp, err := os.CreateTemp(parent, ".keydock-image-*")
-	if err != nil {
-		return imageResult{}, fmt.Errorf("无法写入临时图片文件: %w", err)
-	}
-	tmpName := tmp.Name()
-	defer os.Remove(tmpName)
-
-	if err := tmp.Chmod(0644); err != nil {
-		tmp.Close()
+func (workspace *imageWorkspace) persistImage(ctx context.Context, output string, data []byte, revisedPrompt, mimeType string) (imageResult, error) {
+	if err := workspace.saveImage(ctx, output, data); err != nil {
 		return imageResult{}, err
-	}
-	if _, err := tmp.Write(data); err != nil {
-		tmp.Close()
-		return imageResult{}, fmt.Errorf("写入图片数据失败: %w", err)
-	}
-	if err := tmp.Sync(); err != nil {
-		tmp.Close()
-		return imageResult{}, err
-	}
-	if err := tmp.Close(); err != nil {
-		return imageResult{}, err
-	}
-	if err := os.Rename(tmpName, absOut); err != nil {
-		return imageResult{}, fmt.Errorf("保存图片文件失败: %w", err)
 	}
 
 	return imageResult{
-		Path:          absOut,
+		Path:          filepath.Join(workspace.path, output),
 		MIMEType:      mimeType,
 		Data:          data,
 		RevisedPrompt: revisedPrompt,

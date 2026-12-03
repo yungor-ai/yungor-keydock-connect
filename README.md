@@ -21,9 +21,11 @@ Windows 安装包可在 KeyDock 服务的 `/software` 下载。安装需要管�
 
 ### 在 Codex 对话中生成或编辑图片
 
-升级后在 Connect 点一次 **连接并测试**，再重启 Codex 或打开新对话。例如输入「生成一张海边灯塔的插画，保存到当前项目并显示出来」，或指定项目里的原图描述修改内容并保存到新文件。
+升级后在 Connect 点一次 **连接并测试**，再重启 Codex 或打开新对话。例如输入「生成一张海边灯塔的插画，保存为 lighthouse.png 并显示出来」。改图前，将原图和可选遮罩复制到图片目录，用相对路径指定输入，并为结果取一个新文件名。
 
-Connect 会在本机 Codex 配置中注册内置的 `keydock-connect` 本地 MCP 服务（提供 `generate_image` 与 `edit_image` 工具），无需登录个人 ChatGPT 账号，不向 Codex 注入全局提示词，也不依赖外部 Python 环境或绕过工作区沙箱。网关需要为当前设备的模型 Key 开通图片生成或编辑接口。图片调用会产生相应用量，「重新检查接入」只测试文本请求。
+Connect 在本机 Codex 配置中注册 `keydock-connect` MCP 服务，提供 `generate_image` 和 `edit_image`，沿用设备的模型 Key。图片调用会产生网关用量，「重新检查接入」只测试文本请求。
+
+macOS 的默认图片目录是 `~/Library/Application Support/Yungor/KeyDockConnectImages`，Windows 是 `%APPDATA%\Yungor\KeyDockConnectImages`。MCP 只在该目录读写，仅创建新文件。需要在指定项目目录操作时，在启动 Codex 的环境中设置 `KEYDOCK_IMAGE_WORKSPACE` 为已存在的独立目录的绝对路径，然后从该环境重新启动 Codex。系统盘根目录、用户主目录、Codex 配置目录和 Connect 凭据目录不能用作图片目录。 保存图片需要支持硬链接的文件系统，例如 APFS 或 NTFS。
 
 ## 检查更新
 

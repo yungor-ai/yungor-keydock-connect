@@ -13,13 +13,12 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 )
 
 // Minimal valid 1x1 PNG and 1x1 JPEG fixtures.
 var (
-	tinyPNG = mustDecodeBase64("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO7Z0ioAAAAASUVORK5CYII=")
+	tinyPNG = mustDecodeBase64("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgy3sGAAHYAVscOso8AAAAAElFTkSuQmCC")
 	tinyJPG = mustDecodeBase64("/9j/4AAQSkZJRgABAQEASABIAAD/2wBDAP//////////////////////////////////////////////////////////////////////////////////////wgALCAABAAEBAREA/8QAFBABAAAAAAAAAAAAAAAAAAAAAP/aAAgBAQABPxA=")
 )
 
@@ -33,21 +32,45 @@ func mustDecodeBase64(s string) []byte {
 
 func runRPCBatch(t *testing.T, srv Server, lines ...string) []rpcResponse {
 	t.Helper()
-	input := strings.Join(lines, "\n") + "\n"
-	var out bytes.Buffer
-	if err := srv.Run(context.Background(), strings.NewReader(input), &out); err != nil {
-		t.Fatalf("Server.Run failed: %v", err)
-	}
+	return runRPCBatchIn(t, srv, t.TempDir(), lines...)
+}
+
+func runRPCBatchIn(t *testing.T, srv Server, work string, lines ...string) []rpcResponse {
+	t.Helper()
+	in, requests := io.Pipe()
+	replies, out := io.Pipe()
+	defer requests.Close()
+	defer replies.Close()
+	done := make(chan error, 1)
+	go func() {
+		err := srv.Run(WithWorkspace(context.Background(), work), in, out)
+		out.CloseWithError(err)
+		done <- err
+	}()
+	dec := json.NewDecoder(replies)
 	var responses []rpcResponse
-	for _, line := range strings.Split(strings.TrimSpace(out.String()), "\n") {
-		if strings.TrimSpace(line) == "" {
-			continue
+	for _, line := range lines {
+		var req rpcRequest
+		if err := json.Unmarshal([]byte(line), &req); err != nil {
+			t.Fatal(err)
 		}
-		var resp rpcResponse
-		if err := json.Unmarshal([]byte(line), &resp); err != nil {
-			t.Fatalf("invalid JSON-RPC response %q: %v", line, err)
+		if _, err := io.WriteString(requests, line+"\n"); err != nil {
+			t.Fatal(err)
 		}
-		responses = append(responses, resp)
+		if len(req.ID) > 0 {
+			var resp rpcResponse
+			if err := dec.Decode(&resp); err != nil {
+				t.Fatal(err)
+			}
+			if string(resp.ID) != string(req.ID) {
+				t.Fatalf("unexpected reply id %s for request %s", resp.ID, req.ID)
+			}
+			responses = append(responses, resp)
+		}
+	}
+	requests.Close()
+	if err := <-done; err != nil {
+		t.Fatal(err)
 	}
 	return responses
 }
@@ -211,7 +234,7 @@ func TestGenerateAndEditImageEndToEnd(t *testing.T) {
 		},
 	})
 
-	resps := runRPCBatch(t, srv, string(genCall), string(editCall))
+	resps := runRPCBatchIn(t, srv, work, string(genCall), string(editCall))
 	if !sawGen || !sawEdit || len(resps) != 2 {
 		t.Fatalf("expected both generate and edit calls to succeed, got %+v", resps)
 	}
@@ -270,7 +293,7 @@ func TestSecurityRedactionRedirectAndSymlinkProtection(t *testing.T) {
 			},
 		},
 	})
-	resps := runRPCBatch(t, srv, string(call))
+	resps := runRPCBatchIn(t, srv, work, string(call))
 	encoded, _ := json.Marshal(resps[0].Result)
 	if bytes.Contains(encoded, []byte(secret)) || !bytes.Contains(encoded, []byte("[redacted]")) || !bytes.Contains(encoded, []byte(`"isError":true`)) {
 		t.Fatalf("secret was not redacted from MCP error output: %s", encoded)
@@ -281,7 +304,7 @@ func TestSecurityRedactionRedirectAndSymlinkProtection(t *testing.T) {
 		HTTP:    gw.Client(),
 		Profile: func() (string, string, error) { return gw.URL + "/redirect", secret, nil },
 	}
-	resps = runRPCBatch(t, redirectSrv, string(call))
+	resps = runRPCBatchIn(t, redirectSrv, work, string(call))
 	encoded, _ = json.Marshal(resps[0].Result)
 	if !bytes.Contains(encoded, []byte("HTTP 302")) {
 		t.Fatalf("expected HTTP 302 rejection without following redirect, got: %s", encoded)
@@ -292,7 +315,7 @@ func TestSecurityRedactionRedirectAndSymlinkProtection(t *testing.T) {
 		HTTP:    gw.Client(),
 		Profile: func() (string, string, error) { return "http://insecure.example.test/v1", secret, nil },
 	}
-	resps = runRPCBatch(t, httpSrv, string(call))
+	resps = runRPCBatchIn(t, httpSrv, work, string(call))
 	encoded, _ = json.Marshal(resps[0].Result)
 	if !bytes.Contains(encoded, []byte(`"isError":true`)) {
 		t.Fatalf("expected non-HTTPS rejection, got: %s", encoded)
@@ -312,7 +335,7 @@ func TestSecurityRedactionRedirectAndSymlinkProtection(t *testing.T) {
 				},
 			},
 		})
-		resps = runRPCBatch(t, srv, string(symCall))
+		resps = runRPCBatchIn(t, srv, work, string(symCall))
 		encoded, _ = json.Marshal(resps[0].Result)
 		if !bytes.Contains(encoded, []byte(`"isError":true`)) {
 			t.Fatalf("expected symlink output_path rejection, got: %s", encoded)

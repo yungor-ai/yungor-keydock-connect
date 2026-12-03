@@ -18,6 +18,10 @@ import (
 
 const providerID = "keydock-connect"
 
+// Version zero is the original v0.4.14 candidate. Its exact managed fields
+// must still be reproducible for conflict checks during upgrade and restore.
+const currentMCPConfigVersion = 1
+
 func validInputs(base, model, key string) error {
 	u, err := url.Parse(base)
 	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.ForceQuery || strings.ContainsAny(base, "?#") {
@@ -178,7 +182,14 @@ func (rev *revision) render(original []byte) ([]byte, error) {
 	}
 	pairs := []string{"name = \"KeyDock\"", "base_url = " + quoted(rev.BaseURL), "wire_api = \"responses\""}
 	auth := []string{"command = " + quoted(rev.Command), "args = [\"--credential\"]"}
-	mcpFields := []string{"command = " + quoted(rev.Command), "args = [\"--mcp\"]", "env_vars = [\"CODEX_HOME\"]"}
+	mcpFields := []string{"command = " + quoted(rev.Command), `args = ["--mcp"]`}
+	if rev.MCPConfigVersion == 0 {
+		mcpFields = append(mcpFields, `env_vars = ["CODEX_HOME"]`)
+	} else {
+		// Allow the five-minute gateway request to finish and report an error
+		// or publish the result before Codex times out the tool.
+		mcpFields = append(mcpFields, `env_vars = ["CODEX_HOME", "KEYDOCK_IMAGE_WORKSPACE"]`, "tool_timeout_sec = 360")
+	}
 	var suffix strings.Builder
 	if inlineProvidersAt >= 0 {
 		// An inline table is sealed in TOML and cannot be extended using a table header.
