@@ -113,7 +113,7 @@ python3 scripts/package-core.py dist/app
 
 Windows 和 macOS 共用根目录的 `VERSION`。从默认分支上的发布提交推送与版本一致的 `vX.Y.Z` 标签。GitHub Actions 会在两端测试通过、macOS 安装包完成签名和公证后创建同一个 Release，包含 Windows x64 安装程序、Windows x64 免安装 ZIP、Apple Silicon DMG 和覆盖三个文件的 `SHA256SUMS.txt`。
 
-首次发布前，将 GitHub Actions 的 `macos-release` 环境限定为版本标签，并要求发布负责人审批，或用仓库标签规则限制 `v*` 标签的创建、更新和删除。然后配置以下环境 Secrets。证书需为 **Developer ID Application**，包含私钥。公证使用 App Store Connect 团队 API Key。
+首次发布前，将 GitHub Actions 的 `macos-release` 环境限定为版本标签，并要求发布负责人审批，或用仓库标签规则限制 `v*` 标签的创建、更新和删除。签名步骤同时绑定以下两套各 5 个环境 Secret，实际只需完整配置其中一套：`MACOS_*` 用 App Store Connect 团队 API Key 公证，`APPLE_*` 用 Apple ID 的 App 专用密码公证。证书均需为 **Developer ID Application**，包含私钥。两套混用或残缺时，签名脚本会在创建钥匙串之前拒绝运行。
 
 | Secret | 内容 |
 | --- | --- |
@@ -122,5 +122,15 @@ Windows 和 macOS 共用根目录的 `VERSION`。从默认分支上的发布提�
 | `MACOS_NOTARY_KEY_BASE64` | App Store Connect 团队 API 私钥 `.p8` 的 Base64 |
 | `MACOS_NOTARY_KEY_ID` | API Key ID |
 | `MACOS_NOTARY_ISSUER_ID` | API Issuer ID |
+
+| Secret | 内容 |
+| --- | --- |
+| `APPLE_CERTIFICATE_BASE64` | Developer ID Application `.p12` 的 Base64 |
+| `APPLE_CERTIFICATE_PASSWORD` | `.p12` 导出密码 |
+| `APPLE_ID` | 用于公证的 Apple ID |
+| `APPLE_APP_SPECIFIC_PASSWORD` | 该 Apple ID 的 App 专用密码 |
+| `APPLE_TEAM_ID` | App Store Connect 团队 ID |
+
+手动运行 CI 会执行常规构建与测试，正式签名和发布由经审批的版本标签触发。
 
 发布任务通过 GitHub CLI 先上传到草稿，全部附件上传成功后公开。上传中断时，先检查该标签是否已有草稿，再按需补齐对应构建的附件和校验文件。[GitHub CLI 发布说明](https://cli.github.com/manual/gh_release_create)
