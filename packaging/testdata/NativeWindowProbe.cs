@@ -5,7 +5,6 @@ using System.Drawing.Imaging;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
-using System.Windows.Forms;
 
 public static class KeyDockWindowProbe {
     private delegate bool EnumProc(IntPtr hwnd, IntPtr arg);
@@ -25,6 +24,10 @@ public static class KeyDockWindowProbe {
     [DllImport("user32.dll")] private static extern bool GetWindowRect(IntPtr hwnd,out Rect rect);
     [DllImport("dwmapi.dll")] private static extern int DwmGetWindowAttribute(IntPtr window,int attr,out Rect value,int size);
     [DllImport("user32.dll")] private static extern bool GetClientRect(IntPtr window,out Rect value);
+    [DllImport("user32.dll")] private static extern IntPtr GetDC(IntPtr window);
+    [DllImport("user32.dll")] private static extern int ReleaseDC(IntPtr window,IntPtr dc);
+    [DllImport("gdi32.dll")] private static extern IntPtr SelectObject(IntPtr dc,IntPtr obj);
+    [DllImport("gdi32.dll",CharSet=CharSet.Unicode)] private static extern bool GetTextExtentPoint32(IntPtr dc,string text,int length,out Size size);
     [DllImport("user32.dll")] private static extern bool ClientToScreen(IntPtr window,ref Point pt);
     [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] private static extern bool SetForegroundWindow(IntPtr hwnd);
@@ -211,12 +214,25 @@ public static class KeyDockWindowProbe {
         var label=Child(window,"label",text);
         Rect client;
         if(label==IntPtr.Zero || !GetClientRect(label,out client))throw new Exception("Missing visible label: "+text);
-        using(var g=Graphics.FromHwnd(label))
-        using(var font=new Font("Microsoft YaHei UI",10f)){
-            var flags=TextFormatFlags.SingleLine|TextFormatFlags.NoPadding|TextFormatFlags.NoPrefix;
-            var required=TextRenderer.MeasureText(g,text,font,Size.Empty,flags).Width;
+        // Measure with the existing STATIC control's font and DPI.
+        IntPtr font;
+        if(Send(label,0x0031,IntPtr.Zero,IntPtr.Zero,TimedFlags,750,out font)==IntPtr.Zero)
+            throw new Exception("Could not read the native label font: "+text);
+        var dc=GetDC(label);
+        if(dc==IntPtr.Zero)throw new Exception("Could not open the native label drawing context: "+text);
+        var previousFont=IntPtr.Zero;
+        try{
+            if(font!=IntPtr.Zero){
+                previousFont=SelectObject(dc,font);
+                if(previousFont==IntPtr.Zero)throw new Exception("Could not select the native label font: "+text);
+            }
+            Size extent;
+            if(!GetTextExtentPoint32(dc,text,text.Length,out extent))throw new Exception("Could not measure the native label: "+text);
             int available=client.right-client.left;
-            if(available+2<required)throw new Exception(String.Format("Label is clipped ({0}px available, {1}px needed): {2}",available,required,text));
+            if(available+2<extent.Width)throw new Exception(String.Format("Label is clipped ({0}px available, {1}px needed): {2}",available,extent.Width,text));
+        } finally {
+            if(previousFont!=IntPtr.Zero)SelectObject(dc,previousFont);
+            ReleaseDC(label,dc);
         }
     }
     public static string AssertDialogMessage(IntPtr dialog,IntPtr owner,string text){

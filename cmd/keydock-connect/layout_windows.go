@@ -76,7 +76,7 @@ func (ui *nativeWindow) build(icon *walk.Icon) error {
 		Layout:     d.HBox{Margins: d.Margins{Left: 22, Top: 9, Right: 22, Bottom: 10}, Spacing: 12, Alignment: d.AlignHNearVCenter},
 		Children: []d.Widget{
 			d.ImageView{Image: icon, Mode: d.ImageViewModeZoom, MinSize: d.Size{Width: 40, Height: 40}, MaxSize: d.Size{Width: 40, Height: 40}},
-			d.Composite{Layout: d.VBox{MarginsZero: true, Spacing: 2}, Children: []d.Widget{
+			d.Composite{Layout: d.VBox{MarginsZero: true, Spacing: 2, Alignment: d.AlignHNearVNear}, Children: []d.Widget{
 				d.Composite{Layout: d.HBox{MarginsZero: true, SpacingZero: true, Alignment: d.AlignHNearVCenter}, Children: []d.Widget{
 					d.Label{Text: "KeyDock Connect", Font: uiFont(16, true), TextColor: colors.ink},
 					d.HSpacer{},
