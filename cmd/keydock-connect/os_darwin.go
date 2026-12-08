@@ -70,6 +70,8 @@ type macWindow struct {
 	stopActions    context.CancelFunc
 	actions        sync.WaitGroup
 	stateUpdate    sync.Mutex
+	modelCheckMu   sync.Mutex
+	stopModelCheck context.CancelFunc
 	update         macUpdate
 	closeOnce      sync.Once
 	closeErr       error
@@ -109,6 +111,7 @@ func (current *macWindow) publishState(initial bool) desktop.State {
 		defer C.free(unsafe.Pointer(server))
 	}
 	device := C.CString(state.Device)
+	account := C.CString(state.Account)
 	active := ""
 	if state.Configured {
 		active = state.Model
@@ -120,13 +123,22 @@ func (current *macWindow) publishState(initial bool) desktop.State {
 	modelOptionsError := C.CString(state.ModelOptionsError)
 	updatedAt := C.CString(formatMacSubscriptionTime(state.SubscriptionUpdatedAt))
 	defer C.free(unsafe.Pointer(device))
+	defer C.free(unsafe.Pointer(account))
 	defer C.free(unsafe.Pointer(activeModel))
 	defer C.free(unsafe.Pointer(assignedModel))
 	defer C.free(unsafe.Pointer(modelOptions))
 	defer C.free(unsafe.Pointer(modelOptionsError))
 	defer C.free(unsafe.Pointer(updatedAt))
-	C.kdSetState(server, device, activeModel, assignedModel, modelOptions, modelOptionsError, C.ulonglong(state.ModelEnrollment), cFlag(state.Paired),
+	C.kdSetState(server, device, account, activeModel, assignedModel, modelOptions, modelOptionsError, C.ulonglong(state.ModelEnrollment), cFlag(state.Paired),
 		cFlag(state.Restorable), cFlag(state.Subscription), cProxyMode(state.ProxyMode), updatedAt, cFlag(state.SubscriptionRefreshFailed))
+	// AppKit displays model check times to the second.
+	for i := range state.ModelChecks {
+		state.ModelChecks[i].CheckedAt = state.ModelChecks[i].CheckedAt.Truncate(time.Second)
+	}
+	checks, _ := json.Marshal(state.ModelChecks)
+	modelChecks := C.CString(string(checks))
+	defer C.free(unsafe.Pointer(modelChecks))
+	C.kdSetModelChecks(modelChecks, cFlag(state.ModelChecksRunning))
 	return state
 }
 
@@ -134,6 +146,49 @@ func (current *macWindow) refreshModels(ctx context.Context) {
 	defer C.kdChangeModelRefreshes(-1)
 	_ = current.controller.RefreshModels(ctx)
 	current.publishState(false)
+}
+
+//export kdMacCheckModels
+func kdMacCheckModels() {
+	current := window
+	current.modelCheckMu.Lock()
+	if current.stopModelCheck != nil {
+		current.modelCheckMu.Unlock()
+		return
+	}
+	ctx, cancel := context.WithCancel(current.actionLifetime)
+	current.stopModelCheck = cancel
+	current.modelCheckMu.Unlock()
+	current.actions.Add(1)
+	go func() {
+		defer current.actions.Done()
+		err := current.controller.CheckModels(ctx, func() { current.publishState(false) })
+		cancel()
+		current.modelCheckMu.Lock()
+		current.stopModelCheck = nil
+		current.modelCheckMu.Unlock()
+		current.publishState(false)
+		message, failed := "文本调用检测完成。", false
+		switch {
+		case errors.Is(err, context.Canceled):
+			message = "已停止检测。"
+		case err != nil:
+			message, failed = err.Error(), true
+		}
+		value := C.CString(message)
+		defer C.free(unsafe.Pointer(value))
+		C.kdFinishModelChecks(value, cFlag(failed))
+	}()
+}
+
+//export kdMacCancelModelChecks
+func kdMacCancelModelChecks() {
+	current := window
+	current.modelCheckMu.Lock()
+	defer current.modelCheckMu.Unlock()
+	if current.stopModelCheck != nil {
+		current.stopModelCheck()
+	}
 }
 
 func cProxyMode(mode proxy.Mode) C.int {

@@ -78,9 +78,11 @@ func (ui *nativeWindow) build(icon *walk.Icon) error {
 			d.ImageView{Image: icon, Mode: d.ImageViewModeZoom, MinSize: d.Size{Width: 40, Height: 40}, MaxSize: d.Size{Width: 40, Height: 40}},
 			d.Composite{Layout: d.VBox{MarginsZero: true, Spacing: 2}, Children: []d.Widget{
 				d.Label{Text: "KeyDock Connect", Font: uiFont(16, true), TextColor: colors.ink},
-				d.Label{AssignTo: &ui.device, TextColor: colors.muted, NoPrefix: true, EllipsisMode: d.EllipsisEnd},
+				d.Composite{Layout: d.HBox{MarginsZero: true, SpacingZero: true, Alignment: d.AlignHNearVCenter}, Children: []d.Widget{
+					d.Label{AssignTo: &ui.identity, TextColor: colors.muted, NoPrefix: true, EllipsisMode: d.EllipsisEnd},
+					d.HSpacer{},
+				}},
 			}},
-			d.HSpacer{},
 		},
 	}
 	fieldLayout := d.VBox{MarginsZero: true, Spacing: 4}
@@ -146,18 +148,15 @@ func (ui *nativeWindow) build(icon *walk.Icon) error {
 			note(&ui.troubleshootingNotice),
 		},
 	}
-	codexFolderNotice := note(&ui.codexFolderNotice)
-	codexFolderNotice.Visible = false
-	checks := d.Composite{Background: colors.card, Layout: section, Children: []d.Widget{
+	models := d.Composite{AssignTo: &ui.models, Visible: false, Background: colors.card, Layout: section, Children: []d.Widget{
 		d.Composite{Layout: inline, Children: []d.Widget{
-			heading("连接检查"),
+			heading("本机默认模型"),
 			d.HSpacer{},
-			d.PushButton{AssignTo: &ui.accessCheck, Text: "重新检查接入", UseLayoutFlags: true,
-				ToolTipText: "使用已保存的设备授权检查接入状态", MinSize: d.Size{Width: 116, Height: 28}, OnClicked: ui.recheckAccess},
+			d.Label{AssignTo: &ui.currentModel, TextColor: colors.muted, NoPrefix: true, EllipsisMode: d.EllipsisEnd},
+			d.PushButton{AssignTo: &ui.modelDisclosure, Text: "查看模型", UseLayoutFlags: true,
+				MinSize: d.Size{Width: 94, Height: 28}, OnClicked: func() { ui.showModelDetails(!ui.modelsExpanded) }},
 		}},
-		note(&ui.accessNotice),
 		d.Composite{AssignTo: &ui.modelControls, Visible: false, Layout: fieldLayout, Children: []d.Widget{
-			d.Label{Text: "本机默认模型", TextColor: colors.muted},
 			d.Composite{Layout: inline, Children: []d.Widget{
 				d.ComboBox{AssignTo: &ui.modelChoices, Accessibility: d.Accessibility{Name: "本机默认模型"},
 					MinSize: d.Size{Width: 144}, MaxSize: d.Size{Width: 226}},
@@ -165,48 +164,69 @@ func (ui *nativeWindow) build(icon *walk.Icon) error {
 					MinSize: d.Size{Width: 82, Height: 28}, OnClicked: ui.refreshModelOptions},
 				d.PushButton{AssignTo: &ui.saveModel, Text: "保存模型", UseLayoutFlags: true,
 					MinSize: d.Size{Width: 82, Height: 28}, OnClicked: ui.selectModel},
+				d.PushButton{AssignTo: &ui.openModelCheck, Text: "模型检测…", UseLayoutFlags: true,
+					MinSize: d.Size{Width: 94, Height: 28}, OnClicked: ui.showModelCheckDialog},
 			}},
 			note(&ui.modelSummary),
 			note(&ui.modelNotice),
 		}},
+	}}
+	checks := d.Composite{Background: colors.card, Layout: section, Children: []d.Widget{
 		d.Composite{Layout: inline, Children: []d.Widget{
-			subheading("设备接入检测"),
+			heading("连接检查"),
 			d.HSpacer{},
-			d.PushButton{AssignTo: &ui.codexFolder, Text: "打开配置文件夹", UseLayoutFlags: true,
-				ToolTipText: "在文件资源管理器中打开 Codex 的 config.toml 所在文件夹",
-				MinSize:     d.Size{Width: 116, Height: 28}, OnClicked: ui.openCodexConfigFolder},
+			d.Label{AssignTo: &ui.checkSummary, Text: "尚未检查", TextColor: colors.muted},
+			d.PushButton{AssignTo: &ui.checkDisclosure, Text: "查看详情", UseLayoutFlags: true,
+				MinSize: d.Size{Width: 94, Height: 28}, OnClicked: ui.toggleCheckDetails},
 		}},
-		codexFolderNotice,
-		ui.checkGrid(connectionStages),
-		troubleshooting,
-		d.Composite{Layout: inline, Children: []d.Widget{
-			subheading("网络访问检测"),
-			d.HSpacer{},
-			d.PushButton{AssignTo: &ui.recheck, Text: "重新检测网络", UseLayoutFlags: true,
-				MinSize: d.Size{Width: 116, Height: 28}, OnClicked: ui.controller.RecheckNetwork},
-		}},
-		ui.checkGrid(networkStages),
+		d.Composite{AssignTo: &ui.checkDetails, Visible: false,
+			Layout: d.VBox{MarginsZero: true, Spacing: 6}, Children: []d.Widget{
+				d.Composite{Layout: inline, Children: []d.Widget{
+					subheading("设备接入检测"),
+					d.HSpacer{},
+					d.PushButton{AssignTo: &ui.accessCheck, Text: "重新检查接入", UseLayoutFlags: true,
+						ToolTipText: "使用已保存的设备授权检查接入状态", MinSize: d.Size{Width: 116, Height: 28}, OnClicked: ui.recheckAccess},
+				}},
+				note(&ui.accessNotice),
+				ui.checkGrid(connectionStages),
+				troubleshooting,
+				d.Composite{Layout: inline, Children: []d.Widget{
+					subheading("网络访问检测"),
+					d.HSpacer{},
+					d.PushButton{AssignTo: &ui.recheck, Text: "重新检测网络", UseLayoutFlags: true,
+						MinSize: d.Size{Width: 116, Height: 28}, OnClicked: ui.controller.RecheckNetwork},
+				}},
+				ui.checkGrid(networkStages),
+			}},
 	}}
 	body := d.ScrollView{AssignTo: &ui.scroll, Background: colors.page,
 		Layout:   d.VBox{Margins: d.Margins{Left: 16, Top: 10, Right: 16, Bottom: 10}, Spacing: 10, Alignment: d.AlignHNearVNear},
-		Children: []d.Widget{connection, proxy, checks, d.VSpacer{}},
+		Children: []d.Widget{connection, proxy, models, checks, d.VSpacer{}},
 	}
+	toolsNotice := note(&ui.message)
+	toolsNotice.Visible = false
+	codexFolderNotice := note(&ui.codexFolderNotice)
+	codexFolderNotice.Visible = false
 	footer := d.Composite{
 		Background: colors.card, Layout: d.VBox{Margins: d.Margins{Left: 16, Top: 8, Right: 16, Bottom: 9}, Spacing: 4},
 		Children: []d.Widget{
+			toolsNotice,
+			codexFolderNotice,
 			d.Composite{Layout: inline, Children: []d.Widget{
-				d.PushButton{AssignTo: &ui.downloads, Text: "软件下载", UseLayoutFlags: true,
-					ToolTipText: "在浏览器打开当前服务器的软件下载页", MinSize: d.Size{Height: 28}, OnClicked: ui.openSoftware},
-				d.PushButton{AssignTo: &ui.checkUpdates, Text: "检查更新", UseLayoutFlags: true,
-					MinSize: d.Size{Height: 28}, OnClicked: ui.checkForUpdate},
-				d.PushButton{AssignTo: &ui.export, Text: exportDiagnosticsLabel, UseLayoutFlags: true,
-					MinSize: d.Size{Height: 28}, OnClicked: ui.exportDiagnostics},
+				d.Label{AssignTo: &ui.trayHint, TextColor: colors.muted, EllipsisMode: d.EllipsisEnd},
 				d.HSpacer{},
-				d.PushButton{AssignTo: &ui.restore, Text: "恢复原 Codex 配置", UseLayoutFlags: true,
-					MinSize: d.Size{Height: 28}, OnClicked: ui.restoreCodex},
-				d.PushButton{Text: "退出接入助手", UseLayoutFlags: true, MinSize: d.Size{Height: 28}, OnClicked: ui.quit},
+				d.PushButton{AssignTo: &ui.more, Text: "更多操作", UseLayoutFlags: true, MinSize: d.Size{Width: 94, Height: 28},
+					ContextMenuItems: []d.MenuItem{
+						d.Action{AssignTo: &ui.downloads, Text: "软件下载", OnTriggered: ui.openSoftware},
+						d.Action{AssignTo: &ui.checkUpdates, Text: "检查更新", OnTriggered: ui.checkForUpdate},
+						d.Separator{},
+						d.Action{AssignTo: &ui.codexFolder, Text: "打开 Codex 配置文件夹", OnTriggered: ui.openCodexConfigFolder},
+						d.Action{AssignTo: &ui.export, Text: exportDiagnosticsLabel, OnTriggered: ui.exportDiagnostics},
+						d.Separator{},
+						d.Action{AssignTo: &ui.restore, Text: "恢复原 Codex 配置", Enabled: false, OnTriggered: ui.restoreCodex},
+						d.Action{Text: "退出接入助手", OnTriggered: ui.quit},
+					}, OnClicked: ui.showMoreMenu},
 			}},
-			note(&ui.message),
 		},
 	}
 	err := (d.MainWindow{
@@ -287,7 +307,66 @@ func (ui *nativeWindow) renderChecks() {
 		ui.setNotice(ui.troubleshootingNotice, "", ui.colors.muted)
 	}
 	ui.setControlVisible(ui.troubleshooting, showHint)
+	ui.renderCheckSummary()
 	ui.renderNetworkAction()
+}
+
+func (ui *nativeWindow) renderCheckSummary() {
+	pending := 0
+	running, needsAttention := false, false
+	for _, row := range ui.rows {
+		switch ui.results[row.stage.id].Status {
+		case "running":
+			running = true
+		case "failed", "warning":
+			needsAttention = true
+		case "", "pending":
+			pending++
+		}
+	}
+	text, color := "检查完成", ui.colors.success
+	switch {
+	case running:
+		text, color = "检查中…", ui.colors.accent
+	case needsAttention:
+		text, color = "有项目需处理", ui.colors.danger
+	case pending == len(ui.rows):
+		text, color = "尚未检查", ui.colors.muted
+	case pending > 0:
+		text, color = "部分项目待检查", ui.colors.muted
+	}
+	ui.checkSummary.SetTextColor(color)
+	ui.checkSummary.SetText(text)
+}
+
+func (ui *nativeWindow) toggleCheckDetails() {
+	ui.checksExpanded = !ui.checksExpanded
+	ui.setControlVisible(ui.checkDetails, ui.checksExpanded)
+	if ui.checksExpanded {
+		ui.checkDisclosure.SetText("收起详情")
+	} else {
+		ui.checkDisclosure.SetText("查看详情")
+	}
+}
+
+func (ui *nativeWindow) showModelDetails(expanded bool) {
+	ui.modelsExpanded = expanded
+	ui.setControlVisible(ui.modelControls, expanded)
+	if expanded {
+		ui.modelDisclosure.SetText("收起模型")
+	} else {
+		ui.modelDisclosure.SetText("查看模型")
+	}
+}
+
+func (ui *nativeWindow) showMoreMenu() {
+	handle := ui.more.Handle()
+	var bounds win.RECT
+	if win.GetWindowRect(handle, &bounds) {
+		position := win.MAKELONG(uint16(bounds.Left), uint16(bounds.Bottom))
+		// Use the same native menu for a button click and the context-menu key.
+		win.SendMessage(handle, win.WM_CONTEXTMENU, uintptr(handle), uintptr(position))
+	}
 }
 
 func (ui *nativeWindow) networkCheckRunning() bool {
@@ -300,8 +379,9 @@ func (ui *nativeWindow) renderNetworkAction() {
 
 func (ui *nativeWindow) revealFocusedControls() {
 	// ScrollView does not scroll focused children into view during keyboard navigation.
-	for _, control := range []walk.Widget{ui.server, ui.key, ui.connect, ui.proxyModes, ui.proxy, ui.accessCheck,
-		ui.modelChoices, ui.reloadModels, ui.saveModel, ui.codexFolder, ui.timeSettings, ui.recheck} {
+	for _, control := range []walk.Widget{ui.server, ui.key, ui.connect, ui.proxyModes, ui.proxy, ui.modelDisclosure,
+		ui.modelChoices, ui.reloadModels, ui.saveModel, ui.openModelCheck,
+		ui.checkDisclosure, ui.accessCheck, ui.timeSettings, ui.recheck} {
 		control.FocusedChanged().Attach(func() {
 			if !control.Focused() {
 				return

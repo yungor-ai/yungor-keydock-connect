@@ -5,10 +5,12 @@ import (
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/rand"
+	"encoding/json"
 	"errors"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -202,8 +204,8 @@ func TestInlineProviderAndNameCollision(t *testing.T) {
 		t.Fatalf("collision should be backed up and repaired: %v", err)
 	}
 	backups := listBackups(t, home)
-	if len(backups) != 1 || read(t, backups[0]) != collision {
-		t.Fatalf("expected backup of colliding config, got %v", backups)
+	if len(backups) != 2 || read(t, backups[0]) != original || read(t, backups[1]) != collision {
+		t.Fatalf("expected both overwritten configurations in history, got %v", backups)
 	}
 	if !store.matches(home, dir, gateway, "test", "sample-key") || !strings.Contains(read(t, path), "[projects.'/work']") {
 		t.Fatal("repaired config did not preserve user project or apply keydock profile")
@@ -539,7 +541,7 @@ func TestKeepEditedInlineOtherProvider(t *testing.T) {
 	}
 }
 
-func TestEditDuringPrepareCanBeRetried(t *testing.T) {
+func TestFirstApplyRebasesEditDuringPrepare(t *testing.T) {
 	store, home, dir := testStore(t), t.TempDir(), t.TempDir()
 	path := filepath.Join(home, "config.toml")
 	const latest = "# a different editor saved this before our commit\n"
@@ -552,24 +554,21 @@ func TestEditDuringPrepareCanBeRetried(t *testing.T) {
 		}
 		return protect(data)
 	}
-	if err := store.apply(home, dir, gateway, "first", "key"); !errors.Is(err, conflict) {
-		t.Fatalf("expected concurrent change detection: %v", err)
-	}
-	if got := read(t, path); got != latest {
-		t.Fatal("concurrent edit overwritten")
-	}
 	if err := store.apply(home, dir, gateway, "first", "key"); err != nil {
 		t.Fatal(err)
+	}
+	if backups := listBackups(t, home); len(backups) != 1 || read(t, backups[0]) != latest {
+		t.Fatal("concurrent edit was not backed up byte for byte")
 	}
 	if err := store.restore(home, dir); err != nil {
 		t.Fatal(err)
 	}
 	if got := read(t, path); got != latest {
-		t.Fatal("retry lost previous edit")
+		t.Fatal("restoring the original config lost the concurrent edit")
 	}
 }
 
-func TestModelEditDuringPrepareSurvivesRetry(t *testing.T) {
+func TestApplyKeepsModelEditDuringPrepare(t *testing.T) {
 	store, home, dir := testStore(t), t.TempDir(), t.TempDir()
 	path := filepath.Join(home, "config.toml")
 	if err := store.apply(home, dir, gateway, "assigned", "old-key"); err != nil {
@@ -585,17 +584,125 @@ func TestModelEditDuringPrepareSurvivesRetry(t *testing.T) {
 		}
 		return protect(data)
 	}
-	if err := store.apply(home, dir, gateway, "replacement", "next-key"); !errors.Is(err, conflict) {
-		t.Fatalf("expected concurrent change detection: %v", err)
-	}
-	if !store.matches(home, dir, gateway, "newer", "old-key") || store.matches(home, dir, gateway, "newer", "next-key") {
-		t.Fatal("interrupted write changed the model or credentials")
-	}
 	if err := store.apply(home, dir, gateway, "replacement", "next-key"); err != nil {
 		t.Fatal(err)
 	}
 	if !store.matches(home, dir, gateway, "newer", "next-key") {
-		t.Fatal("retry lost the newer model selection")
+		t.Fatal("reconnect lost the newer model selection or failed to rotate the credentials")
+	}
+}
+
+func TestSetModelOverwritesRepeatedEditsWithBackup(t *testing.T) {
+	store, home, dir := testStore(t), t.TempDir(), t.TempDir()
+	path := filepath.Join(home, "config.toml")
+	if err := store.apply(home, dir, gateway, "assigned", "device-key"); err != nil {
+		t.Fatal(err)
+	}
+	protect := store.seal
+	var latest string
+	store.seal = func(data []byte) ([]byte, error) {
+		var s state
+		if err := json.Unmarshal(data, &s); err != nil {
+			t.Fatal(err)
+		}
+		if s.Pending != nil {
+			latest = read(t, path) + "# another editor saved during preparation\n"
+			mustWrite(t, path, latest)
+		}
+		return protect(data)
+	}
+	if err := store.setModel(home, dir, gateway, "selected", "device-key"); err != nil {
+		t.Fatal(err)
+	}
+	if !store.matches(home, dir, gateway, "selected", "device-key") {
+		t.Fatal("the requested model was not applied")
+	}
+	backups := listBackups(t, home)
+	if len(backups) != 1 || read(t, backups[0]) != latest {
+		t.Fatal("the last overwritten configuration was not backed up")
+	}
+	mustWrite(t, path, read(t, backups[0]))
+	if !store.matches(home, dir, gateway, "assigned", "device-key") {
+		t.Fatal("restoring the backup did not recover the previous model")
+	}
+}
+
+func TestApplyBacksUpEditsMadeDuringBackup(t *testing.T) {
+	store, home, dir := testStore(t), t.TempDir(), t.TempDir()
+	path := filepath.Join(home, "config.toml")
+	if err := store.apply(home, dir, gateway, "assigned", "key"); err != nil {
+		t.Fatal(err)
+	}
+	now := store.now
+	var latest string
+	var edits int
+	store.now = func() time.Time {
+		if edits < 2 {
+			edits++
+			latest = read(t, path) + "# external edit during backup\n"
+			mustWrite(t, path, latest)
+		}
+		return now()
+	}
+	if err := store.setModel(home, dir, gateway, "selected", "key"); err != nil {
+		t.Fatal(err)
+	}
+	backups := listBackups(t, home)
+	if edits != 2 || len(backups) == 0 || read(t, backups[len(backups)-1]) != latest {
+		t.Fatal("history lost the latest edit made during a backup")
+	}
+	if !store.matches(home, dir, gateway, "selected", "key") {
+		t.Fatal("the selected model was not saved")
+	}
+}
+
+func TestApplyLeavesConfigAndCredentialIntactWhenBackupFails(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("this test uses Unix directory permissions")
+	}
+	store, home, dir := testStore(t), t.TempDir(), t.TempDir()
+	path := filepath.Join(home, "config.toml")
+	if err := store.apply(home, dir, gateway, "assigned", "old-key"); err != nil {
+		t.Fatal(err)
+	}
+	before := read(t, path)
+	if err := os.Chmod(home, 0500); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chmod(home, 0700)
+	if probe, err := os.CreateTemp(home, "permission-probe-"); err == nil {
+		probe.Close()
+		t.Skip("test account can create files in a read-only directory")
+	} else if !errors.Is(err, fs.ErrPermission) {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(home, 0700); err != nil {
+		t.Fatal(err)
+	}
+	now := store.now
+	store.now = func() time.Time {
+		if err := os.Chmod(home, 0500); err != nil {
+			t.Fatal(err)
+		}
+		return now()
+	}
+	err := store.apply(home, dir, gateway, "new-model", "new-key")
+	if !errors.Is(err, fs.ErrPermission) || !strings.Contains(err.Error(), "无法备份现有 Codex 配置") {
+		t.Fatalf("expected a backup error: %v", err)
+	}
+	if got := read(t, path); got != before {
+		t.Fatal("the live config changed while its backup was unavailable")
+	}
+	if !store.matches(home, dir, gateway, "assigned", "old-key") {
+		t.Fatal("a failed backup changed the protected profile")
+	}
+	// Updating only the credential leaves the TOML unchanged and needs no
+	// writable config directory or extra copy of the same contents.
+	if err := store.apply(home, dir, gateway, "assigned", "rotated-key"); err != nil {
+		t.Fatal(err)
+	}
+	if !store.matches(home, dir, gateway, "assigned", "rotated-key") || len(listBackups(t, home)) != 0 {
+		t.Fatal("credential-only update changed the file or created a backup")
 	}
 }
 

@@ -22,46 +22,55 @@ import (
 const exportDiagnosticsLabel = "导出诊断日志"
 
 type nativeWindow struct {
-	app                           *walk.Application
-	controller                    *desktop.Controller
-	window                        *walk.MainWindow
-	scroll                        *walk.ScrollView
-	server, key                   *walk.LineEdit
-	device                        *walk.Label
-	message                       *walk.TextLabel
-	connectionNotice              *walk.TextLabel
-	modelControls                 *walk.Composite
-	modelSummary, modelNotice     *walk.TextLabel
-	modelChoices                  *walk.ComboBox
-	saveModel, reloadModels       *walk.PushButton
-	shownModels                   []string
-	lifetime                      context.Context
-	modelListCancel               context.CancelFunc
-	proxyHint, tunHint            *walk.TextLabel
-	subscriptionHint              *walk.TextLabel
-	proxyNotice                   *walk.TextLabel
-	accessNotice                  *walk.TextLabel
-	codexFolderNotice             *walk.TextLabel
-	clockHint                     *walk.TextLabel
-	troubleshootingNotice         *walk.TextLabel
-	troubleshooting               *walk.Composite
-	proxyState                    *walk.Label
-	proxyUpdatedAt                *walk.TextLabel
-	proxyModes                    *walk.ComboBox
-	rows                          []*checkRow
-	colors                        windowColors
-	connect, proxy, restore       *walk.PushButton
-	export, recheck, timeSettings *walk.PushButton
-	accessCheck                   *walk.PushButton
-	codexFolder                   *walk.PushButton
-	downloads, checkUpdates       *walk.PushButton
-	state                         desktop.State
-	cleaned                       bool
-	results                       map[string]desktop.Check
-	cancel                        context.CancelFunc
-	quitting                      bool
-	choosingExportPath            bool
-	confirmingAction              bool
+	app                          *walk.Application
+	controller                   *desktop.Controller
+	window                       *walk.MainWindow
+	scroll                       *walk.ScrollView
+	server, key                  *walk.LineEdit
+	identity, trayHint           *walk.Label
+	message                      *walk.TextLabel
+	connectionNotice             *walk.TextLabel
+	models, modelControls        *walk.Composite
+	currentModel                 *walk.Label
+	modelDisclosure              *walk.PushButton
+	modelsExpanded               bool
+	modelSummary, modelNotice    *walk.TextLabel
+	modelChoices                 *walk.ComboBox
+	saveModel, reloadModels      *walk.PushButton
+	openModelCheck               *walk.PushButton
+	modelCheckDialog             *modelCheckDialog
+	shownModels                  []string
+	lifetime                     context.Context
+	modelListCancel              context.CancelFunc
+	proxyHint, tunHint           *walk.TextLabel
+	subscriptionHint             *walk.TextLabel
+	proxyNotice                  *walk.TextLabel
+	accessNotice                 *walk.TextLabel
+	checkDetails                 *walk.Composite
+	checkSummary                 *walk.Label
+	checkDisclosure              *walk.PushButton
+	checksExpanded               bool
+	codexFolderNotice            *walk.TextLabel
+	clockHint                    *walk.TextLabel
+	troubleshootingNotice        *walk.TextLabel
+	troubleshooting              *walk.Composite
+	proxyState                   *walk.Label
+	proxyUpdatedAt               *walk.TextLabel
+	proxyModes                   *walk.ComboBox
+	rows                         []*checkRow
+	colors                       windowColors
+	connect, proxy, more         *walk.PushButton
+	recheck, timeSettings        *walk.PushButton
+	accessCheck                  *walk.PushButton
+	downloads, checkUpdates      *walk.Action
+	codexFolder, export, restore *walk.Action
+	state                        desktop.State
+	cleaned                      bool
+	results                      map[string]desktop.Check
+	cancel                       context.CancelFunc
+	quitting                     bool
+	choosingExportPath           bool
+	confirmingAction             bool
 }
 
 func runWindow(dir string, controller *desktop.Controller) error {
@@ -103,9 +112,9 @@ func runWindow(dir string, controller *desktop.Controller) error {
 	}
 	if tray != nil {
 		defer tray.Dispose()
-		ui.setMessage("关闭窗口后可从系统托盘重新打开。", ui.colors.muted)
+		ui.trayHint.SetText("关闭窗口后可从系统托盘重新打开")
 	} else {
-		ui.setMessage("关闭窗口将退出接入助手。", ui.colors.muted)
+		ui.trayHint.SetText("关闭窗口将退出接入助手")
 	}
 	cleanup, err := watchActivation(dir, func() { app.Synchronize(ui.show) })
 	if err != nil {
@@ -114,6 +123,10 @@ func runWindow(dir string, controller *desktop.Controller) error {
 	defer cleanup()
 	ui.window.Closing().Attach(func(canceled *bool, _ walk.CloseReason) {
 		*canceled = true
+		if ui.modelCheckDialog != nil {
+			ui.show()
+			return
+		}
 		if tray == nil || !windowsTaskbarAvailable() {
 			ui.quit()
 			return
@@ -238,7 +251,7 @@ func (ui *nativeWindow) createTray(icon *walk.Icon, register func() (*walk.Notif
 func (ui *nativeWindow) fitWindowToMonitor() {
 	// Walk initially measures the scrollable form at its minimum size.
 	// Size the shown form explicitly so those bounds never become the default.
-	preferred := ui.window.SizeFrom96DPI(walk.Size{Width: 720, Height: 710})
+	preferred := ui.window.SizeFrom96DPI(walk.Size{Width: 720, Height: 620})
 	workArea := ui.window.Monitor().WorkArea()
 	bounds := ui.window.BoundsPixels()
 	bounds.Width, bounds.Height = preferred.Width, preferred.Height
@@ -253,6 +266,11 @@ func (ui *nativeWindow) fitWindowToMonitor() {
 
 func (ui *nativeWindow) show() {
 	if ui.quitting || ui.choosingExportPath || ui.confirmingAction {
+		return
+	}
+	if popup := ui.modelCheckDialog; popup != nil {
+		win.SetForegroundWindow(popup.window.Handle())
+		popup.window.Activate()
 		return
 	}
 	if ui.cancel == nil {
@@ -273,17 +291,20 @@ func (ui *nativeWindow) show() {
 func (ui *nativeWindow) refresh() {
 	previous := ui.state
 	ui.state = ui.controller.State()
-	device := "尚未接入设备"
+	identity := "尚未接入设备"
 	switch {
-	case ui.state.Device != "" && ui.state.Model != "":
-		device = ui.state.Device + " · " + ui.state.Model
-	case ui.state.Device != "":
-		device = ui.state.Device
+	case ui.state.Paired && ui.state.Account != "" && ui.state.Device != "":
+		identity = "账号 " + ui.state.Account + " · 设备 " + ui.state.Device
+	case ui.state.Paired && ui.state.Device != "":
+		identity = "设备 " + ui.state.Device
 	case ui.state.Paired:
-		device = "已接入设备"
+		identity = "已接入设备"
 	}
-	ui.device.SetText(device)
+	ui.identity.SetText(identity)
 	ui.renderModelChoices(previous)
+	if popup := ui.modelCheckDialog; popup != nil {
+		ui.renderModelChecks(popup, ui.state.ModelChecks)
+	}
 	ui.enable()
 }
 
@@ -303,6 +324,7 @@ func (ui *nativeWindow) enable() {
 	ui.server.SetEnabled(idle)
 	ui.key.SetEnabled(idle)
 	ui.connect.SetEnabled(idle)
+	ui.more.SetEnabled(!ui.quitting)
 	ui.accessCheck.SetEnabled(idle && ui.state.Paired)
 	ui.codexFolder.SetEnabled(idle)
 	ui.restore.SetEnabled(idle && ui.state.Restorable)
@@ -488,14 +510,16 @@ func (ui *nativeWindow) runTask(notice *walk.TextLabel, progress string, action 
 	ctx, cancel := context.WithCancel(context.Background())
 	ui.cancel = cancel
 	ui.enable()
-	ui.setNotice(notice, progress, ui.colors.accent)
+	if notice != nil {
+		ui.setNotice(notice, progress, ui.colors.accent)
+	}
 	go func() {
 		err := action(ctx)
 		cancel()
 		ui.app.Synchronize(func() {
 			ui.cancel = nil
 			if ui.quitting {
-				if notice != ui.message {
+				if notice != nil && notice != ui.message {
 					ui.setNotice(notice, "", ui.colors.muted)
 				}
 				ui.finishQuit()
@@ -529,7 +553,7 @@ func (ui *nativeWindow) setControlVisible(control walk.Widget, visible bool) {
 		command = win.SW_SHOWNA
 	}
 	win.ShowWindow(handle, command)
-	ui.window.RequestLayout()
+	control.RequestLayout()
 }
 
 func (ui *nativeWindow) quit() {
@@ -537,6 +561,9 @@ func (ui *nativeWindow) quit() {
 		return
 	}
 	ui.quitting = true
+	if popup := ui.modelCheckDialog; popup != nil {
+		popup.window.Cancel()
+	}
 	if ui.modelListCancel != nil {
 		ui.modelListCancel()
 		ui.modelListCancel = nil

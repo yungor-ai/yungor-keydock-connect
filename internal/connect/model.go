@@ -113,9 +113,18 @@ func (c Client) TestModel(ctx context.Context, p Profile) error {
 	defer resp.Body.Close()
 	media, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type"))
 	if media == "text/event-stream" {
-		return completedStream(resp.Body)
+		err = completedStream(resp.Body)
+	} else {
+		err = completedResponse(resp.Body)
 	}
-	data, err := readLimited(resp.Body, modelLimit)
+	if err != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return err
+}
+
+func completedResponse(body io.Reader) error {
+	data, err := readLimited(body, modelLimit)
 	if err != nil {
 		return err
 	}

@@ -89,7 +89,7 @@ func TestMCPConfigAndNeighborPreservation(t *testing.T) {
 	if err := store.apply(home, dir, gateway, "gpt-6.2-sol", "secret-token"); err != nil {
 		t.Fatalf("expected apply to back up and repair MCP edit, got %v", err)
 	}
-	if backups := listBackups(t, home); len(backups) != 1 || read(t, backups[0]) != tampered {
+	if backups := listBackups(t, home); len(backups) != 3 || read(t, backups[2]) != tampered {
 		t.Fatalf("expected backup of tampered MCP config, got %v", backups)
 	}
 	if !store.matches(home, dir, gateway, "gpt-6.2-sol", "secret-token") {

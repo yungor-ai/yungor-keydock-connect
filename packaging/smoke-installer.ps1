@@ -124,6 +124,17 @@ function Get-ProxyActionCount {
     $history = Get-Content -Raw -LiteralPath (Join-Path $state 'diagnostics-history.json') | ConvertFrom-Json
     return @($history | Where-Object { $_.stage -in @('proxy.enable','proxy.disable') }).Count
 }
+function Open-MoreActions([IntPtr]$window) {
+    [KeyDockWindowProbe]::ClickForModal([KeyDockWindowProbe]::Child($window,'button','更多操作'))
+    return Wait-For 'native More Actions menu' {
+        $popup = [KeyDockWindowProbe]::WindowPopup($window)
+        if ($popup -ne [IntPtr]::Zero) { $popup }
+    }
+}
+function Invoke-MoreAction([IntPtr]$window, [string]$label) {
+    $popup = Open-MoreActions $window
+    [KeyDockWindowProbe]::ChooseMenuItem($popup,$label)
+}
 function Test-CrossPathTrayIdentity {
     if (-not [KeyDockWindowProbe]::HasGuidTray($initialSink)) {
         throw 'The installed instance must own its tray icon before testing a different executable path.'
@@ -171,7 +182,7 @@ function Test-CrossPathTrayIdentity {
         Trace-Smoke ([KeyDockWindowProbe]::AssertDialogMessage($tunDialog,$alternateWindow,$tunPreflight))
         [KeyDockWindowProbe]::HideViaClose($tunDialog)
         $null = Wait-For 'TUN warning dismissed' { -not [KeyDockWindowProbe]::IsWindowVisible($tunDialog) }
-        [KeyDockWindowProbe]::Click([KeyDockWindowProbe]::Child($alternateWindow,'button','退出接入助手'))
+        Invoke-MoreAction $alternateWindow '退出接入助手'
         if (-not $alternate.WaitForExit(15000) -or $alternate.ExitCode -ne 0) {
             throw 'The secondary instance failed to exit cleanly.'
         }
@@ -215,25 +226,50 @@ try {
         if ($h -ne [IntPtr]::Zero) { $h }
     }
     $null = Wait-For 'initial connection status' {
-        [KeyDockWindowProbe]::CheckStatus($handle,'设备授权','待检查',$null) -and
+        [KeyDockWindowProbe]::Child($handle,'button','查看详情') -ne [IntPtr]::Zero -and
+        [KeyDockWindowProbe]::Child($handle,'label','尚未接入设备') -ne [IntPtr]::Zero -and
         [KeyDockWindowProbe]::Child($handle,'label','系统代理未启用') -ne [IntPtr]::Zero -and
         [KeyDockWindowProbe]::Child($handle,'label-prefix','最近更新时间 ') -eq [IntPtr]::Zero
     }
     if ([KeyDockWindowProbe]::Child($handle,'any-button','打开 Codex') -ne [IntPtr]::Zero) {
         throw 'The native window still contains the Open Codex button.'
     }
-    if ([KeyDockWindowProbe]::Child($handle,'any-button','重新检查接入') -eq [IntPtr]::Zero -or
-        [KeyDockWindowProbe]::Child($handle,'button','重新检查接入') -ne [IntPtr]::Zero) {
-        throw 'Access recheck must be present but disabled before enrollment.'
+    if ([KeyDockWindowProbe]::Child($handle,'label','设备授权') -ne [IntPtr]::Zero -or
+        [KeyDockWindowProbe]::Child($handle,'visible-button','重新检查接入') -ne [IntPtr]::Zero -or
+        [KeyDockWindowProbe]::Child($handle,'visible-button','查看模型') -ne [IntPtr]::Zero) {
+        throw 'Check details or paired-device model controls were visible on first launch.'
     }
-    [KeyDockWindowProbe]::AssertControlInViewport($handle,[KeyDockWindowProbe]::Child($handle,'button','导出诊断日志'),'底部导出诊断日志')
+    foreach ($tool in @('软件下载','检查更新','打开 Codex 配置文件夹','导出诊断日志','恢复原 Codex 配置','退出接入助手')) {
+        if ([KeyDockWindowProbe]::Child($handle,'visible-button',$tool) -ne [IntPtr]::Zero) {
+            throw "Secondary action remains visible outside of More Actions: $tool"
+        }
+    }
+    [KeyDockWindowProbe]::AssertControlInViewport($handle,[KeyDockWindowProbe]::Child($handle,'button','更多操作'),'底部更多操作')
     [KeyDockWindowProbe]::Capture($handle,(Join-Path $shots '01-first-launch.png'),'设备接入')
     [KeyDockWindowProbe]::AssertControlInViewport($handle,$serverField,'服务器地址')
     [KeyDockWindowProbe]::AssertControlInViewport($handle,$keyField,'设备密钥')
     [KeyDockWindowProbe]::AssertControlInViewport($handle,$startButton,'连接并测试')
+    [KeyDockWindowProbe]::Click([KeyDockWindowProbe]::Child($handle,'button','查看详情'))
+    $null = Wait-For 'expanded checks with access recheck disabled before enrollment' {
+        [KeyDockWindowProbe]::CheckStatus($handle,'设备授权','待检查',$null) -and
+        [KeyDockWindowProbe]::Child($handle,'visible-button','重新检查接入') -ne [IntPtr]::Zero -and
+        [KeyDockWindowProbe]::Child($handle,'button','重新检查接入') -eq [IntPtr]::Zero
+    }
+    [KeyDockWindowProbe]::Click([KeyDockWindowProbe]::Child($handle,'button','收起详情'))
+    if ([KeyDockWindowProbe]::Child($handle,'label','设备授权') -ne [IntPtr]::Zero) {
+        throw 'Connection check details remained visible after collapse.'
+    }
     [KeyDockWindowProbe]::SelectTray($initialSink)
     [KeyDockWindowProbe]::Enter($serverField,$origin)
-    [KeyDockWindowProbe]::Click([KeyDockWindowProbe]::Child($handle,'button','检查更新'))
+    $moreMenu = Open-MoreActions $handle
+    $labels = [KeyDockWindowProbe]::MenuLabels($moreMenu)
+    if (($labels -join '|') -cne '软件下载|检查更新||打开 Codex 配置文件夹|导出诊断日志||恢复原 Codex 配置|退出接入助手') {
+        throw 'More Actions is missing a secondary action or a separator.'
+    }
+    if ([KeyDockWindowProbe]::IsMenuItemEnabled($moreMenu,6)) {
+        throw 'Restore must be disabled before enrollment.'
+    }
+    [KeyDockWindowProbe]::ChooseMenuItem($moreMenu,'检查更新')
     $updateDialog = Wait-For 'update confirmation using the entered server without a Device Key' {
         $h = [KeyDockWindowProbe]::Window($process.Id,$null,'KeyDock Connect 更新')
         if ($h -ne [IntPtr]::Zero -and [KeyDockWindowProbe]::Child($h,'label','发现新版本 v99.0.0') -ne [IntPtr]::Zero) { $h }
@@ -243,6 +279,7 @@ try {
         [KeyDockWindowProbe]::Child($handle,'label','已取消更新。') -ne [IntPtr]::Zero
     }
     if (Test-Path (Join-Path $testRoot 'unexpected-update-download')) { throw 'Cancelling an update started a download.' }
+    [KeyDockWindowProbe]::Click([KeyDockWindowProbe]::Child($handle,'button','查看详情'))
     [KeyDockWindowProbe]::Enter($keyField,'intentionally-wrong-synthetic-key')
     [KeyDockWindowProbe]::Click($startButton)
     $null = Wait-For 'rejected device credential and enabled retry' {
@@ -253,7 +290,7 @@ try {
     $credentialError = [KeyDockWindowProbe]::Child($handle,'label-prefix','服务拒绝了当前密钥（HTTP 401）。请核对服务器地址')
     [KeyDockWindowProbe]::AssertControlInViewport($handle,$credentialError,'设备密钥错误提示')
     $diagnosticsPath = Join-Path $testRoot 'connection-diagnostics.json'
-    [KeyDockWindowProbe]::ClickForModal([KeyDockWindowProbe]::Child($handle,'button','导出诊断日志'))
+    Invoke-MoreAction $handle '导出诊断日志'
     $saveDialog = Wait-For 'native diagnostics save dialog' {
         $h = [KeyDockWindowProbe]::Window($process.Id,'#32770','导出诊断日志')
         if ($h -ne [IntPtr]::Zero -and [KeyDockWindowProbe]::IsWindowVisible($h)) { $h }
@@ -283,21 +320,90 @@ try {
     if ($diagnosticJSON.Contains('intentionally-wrong-synthetic-key') -or $diagnosticJSON.Contains($origin.Trim())) {
         throw 'The diagnostic export contains the raw device key or gateway origin.'
     }
+    $identityLabel = '账号 demo.user · 设备 演示工作站'
     [KeyDockWindowProbe]::Enter($keyField,'fixture-device-key')
     [KeyDockWindowProbe]::Click($startButton)
     $null = Wait-For 'four native connection checks' {
-        $ready = [KeyDockWindowProbe]::Child($handle,'button','恢复原 Codex 配置')
+        $ready = [KeyDockWindowProbe]::Child($handle,'button','查看模型')
         [KeyDockWindowProbe]::CheckStatus($handle,'设备授权','完成','演示工作站') -and
         [KeyDockWindowProbe]::CheckStatus($handle,'Codex 配置','完成','synthetic-model') -and
         [KeyDockWindowProbe]::CheckStatus($handle,'模型连通','完成',$null) -and
         [KeyDockWindowProbe]::CheckStatus($handle,'代理连通','跳过','未分配') -and
-        [KeyDockWindowProbe]::Child($handle,'label','演示工作站 · synthetic-model') -ne [IntPtr]::Zero -and
+        [KeyDockWindowProbe]::Child($handle,'label',$identityLabel) -ne [IntPtr]::Zero -and
+        [KeyDockWindowProbe]::Child($handle,'label','synthetic-model') -ne [IntPtr]::Zero -and
         $ready -ne [IntPtr]::Zero
     }
     [KeyDockWindowProbe]::Capture($handle,(Join-Path $shots '03-without-subscription.png'),'设备接入')
     [KeyDockWindowProbe]::AssertAlignedChecks($handle)
+    if ([KeyDockWindowProbe]::Child($handle,'visible-button','保存模型') -ne [IntPtr]::Zero -or
+        [KeyDockWindowProbe]::Child($handle,'visible-button','刷新列表') -ne [IntPtr]::Zero -or
+        [KeyDockWindowProbe]::Child($handle,'visible-button','模型检测…') -ne [IntPtr]::Zero) {
+        throw 'Model actions were visible without expanding model controls.'
+    }
+    [KeyDockWindowProbe]::Click([KeyDockWindowProbe]::Child($handle,'button','查看模型'))
+    $null = Wait-For 'expanded model controls alongside expanded checks' {
+        [KeyDockWindowProbe]::Child($handle,'visible-button','保存模型') -ne [IntPtr]::Zero -and
+        [KeyDockWindowProbe]::Child($handle,'visible-button','刷新列表') -ne [IntPtr]::Zero -and
+        [KeyDockWindowProbe]::Child($handle,'button','收起详情') -ne [IntPtr]::Zero
+    }
+    if ([KeyDockWindowProbe]::Child($handle,'visible-button','检测全部') -ne [IntPtr]::Zero -or
+        [KeyDockWindowProbe]::HasVisibleModelRows($handle,2)) {
+        throw 'The model detection table and actions should live in the popup.'
+    }
+    [KeyDockWindowProbe]::ClickForModal([KeyDockWindowProbe]::Child($handle,'button','模型检测…'))
+    $modelDialog = Wait-For 'native model detection popup' {
+        $h = [KeyDockWindowProbe]::Window($process.Id,$null,'模型检测')
+        if ($h -ne [IntPtr]::Zero -and [KeyDockWindowProbe]::IsWindowVisible($h)) { $h }
+    }
+    $checkModels = Wait-For 'two gateway models and enabled batch check' {
+        $button = [KeyDockWindowProbe]::Child($modelDialog,'button','检测全部')
+        if ($button -ne [IntPtr]::Zero -and [KeyDockWindowProbe]::HasVisibleModelRows($modelDialog,2)) { $button }
+    }
+    $restrictedProbe = Join-Path $testRoot 'restricted-model-probe'
+    if (Test-Path -LiteralPath $restrictedProbe) { throw 'Listing or expanding initiated a model probe.' }
+    $configBeforeModelCheck = (Get-FileHash $config).Hash
+    $deviceBeforeModelCheck = (Get-FileHash (Join-Path $state 'device.bin')).Hash
+    [KeyDockWindowProbe]::Click($checkModels)
+    $null = Wait-For 'manual catalog check reaches the rate-limited model and completes' {
+        (Test-Path -LiteralPath $restrictedProbe) -and
+        [KeyDockWindowProbe]::Child($modelDialog,'label','已完成文本调用检测。') -ne [IntPtr]::Zero -and
+        [KeyDockWindowProbe]::Child($modelDialog,'button','检测全部') -ne [IntPtr]::Zero
+    }
+    [KeyDockWindowProbe]::Capture($modelDialog,(Join-Path $shots '03-model-detection.png'),'文本调用检测')
+    $holdModelProbe = Join-Path $testRoot 'hold-restricted-model-probe'
+    $null = New-Item -ItemType File -Path $holdModelProbe
+    [KeyDockWindowProbe]::Click([KeyDockWindowProbe]::Child($modelDialog,'button','检测全部'))
+    $null = Wait-For 'model probe in flight before closing the popup' {
+        (Test-Path -LiteralPath (Join-Path $testRoot 'held-model-probe')) -and
+        [KeyDockWindowProbe]::Child($modelDialog,'button','停止检测') -ne [IntPtr]::Zero
+    }
+    [KeyDockWindowProbe]::Click([KeyDockWindowProbe]::Child($modelDialog,'button','关闭'))
+    $null = Wait-For 'closing the popup cancels the in-flight gateway request' {
+        -not [KeyDockWindowProbe]::IsWindowVisible($modelDialog) -and
+        (Test-Path -LiteralPath (Join-Path $testRoot 'canceled-model-probe')) -and
+        [KeyDockWindowProbe]::Child($handle,'button','模型检测…') -ne [IntPtr]::Zero
+    }
+    Remove-Item -LiteralPath $holdModelProbe
+    if ((Get-FileHash $config).Hash -ne $configBeforeModelCheck -or
+        (Get-FileHash (Join-Path $state 'device.bin')).Hash -ne $deviceBeforeModelCheck) {
+        throw 'Checking the model catalog changed the saved device or Codex settings.'
+    }
+    [KeyDockWindowProbe]::Click([KeyDockWindowProbe]::Child($handle,'button','收起模型'))
+    if ([KeyDockWindowProbe]::Child($handle,'visible-button','保存模型') -ne [IntPtr]::Zero -or
+        [KeyDockWindowProbe]::HasVisibleModelRows($handle,2)) {
+        throw 'Model actions remained visible after collapse.'
+    }
+    $beforeRestore = (Get-FileHash $config).Hash
+    Invoke-MoreAction $handle '恢复原 Codex 配置'
+    $restoreDialog = Wait-For 'restore confirmation after enrollment' {
+        $h = [KeyDockWindowProbe]::Window($process.Id,'#32770','恢复原 Codex 配置')
+        if ($h -ne [IntPtr]::Zero -and [KeyDockWindowProbe]::IsWindowVisible($h)) { $h }
+    }
+    [KeyDockWindowProbe]::HideViaClose($restoreDialog)
+    $null = Wait-For 'restore cancelled' { -not [KeyDockWindowProbe]::IsWindowVisible($restoreDialog) }
+    if ((Get-FileHash $config).Hash -ne $beforeRestore) { throw 'Cancelling restore changed the Codex configuration.' }
 
-    # The new action checks the paired device even with unsaved form edits.
+    # Rechecking access uses the paired device even with unsaved form edits.
     $configBeforeRecheck = (Get-FileHash $config).Hash
     $deviceFile = Join-Path $state 'device.bin'
     $enrollmentBeforeRecheck = (Get-FileHash $deviceFile).Hash
@@ -380,7 +486,8 @@ try {
     $shot = Join-Path (Resolve-Path dist/installer).Path 'KeyDockConnect-window.png'
     $connectedShot = Join-Path $shots '03-connected.png'
     [KeyDockWindowProbe]::Capture($handle,$connectedShot,'设备接入')
-    [KeyDockWindowProbe]::AssertReadableLabel($handle,'演示工作站 · synthetic-model')
+    [KeyDockWindowProbe]::AssertReadableLabel($handle,$identityLabel)
+    [KeyDockWindowProbe]::AssertReadableLabel($handle,'synthetic-model')
     [KeyDockWindowProbe]::AssertReadableLabel($handle,'启用后，使用系统代理的应用流量将按订阅规则分流。')
     Copy-Item $connectedShot $shot -Force
     Test-CrossPathTrayIdentity

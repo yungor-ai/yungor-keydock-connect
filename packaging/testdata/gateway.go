@@ -82,7 +82,10 @@ func main() {
 		if _, err := os.Stat(filepath.Join(dir, "subscription-enabled")); err == nil {
 			subscription = origin + "/subscription"
 		}
-		json.NewEncoder(w).Encode(map[string]any{"schema_version": 1, "device_name": "演示工作站", "model": "synthetic-model", "api_base_url": origin + "/v1", "api_key": "synthetic-ci-helper-key", "subscription_url": subscription})
+		json.NewEncoder(w).Encode(map[string]any{
+			"schema_version": 1, "device_name": "演示工作站", "account_username": "demo.user",
+			"model": "synthetic-model", "api_base_url": origin + "/v1", "api_key": "synthetic-ci-helper-key", "subscription_url": subscription,
+		})
 	})
 	mux.HandleFunc("GET /subscription", func(w http.ResponseWriter, r *http.Request) {
 		if _, err := os.Stat(clockSkewFailure); err == nil {
@@ -95,6 +98,14 @@ func main() {
 	mux.HandleFunc("GET /check-proxy", func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprint(w, "KeyDock fixture reached")
 	})
+	mux.HandleFunc("GET /v1/models", func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer synthetic-ci-helper-key" {
+			http.Error(w, "denied", http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"data":[{"id":"synthetic-model"},{"id":"synthetic-restricted-model"}]}`)
+	})
 	mux.HandleFunc("POST /v1/responses", func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "Bearer synthetic-ci-helper-key" {
 			http.Error(w, "denied", 401)
@@ -103,9 +114,37 @@ func main() {
 		var req struct {
 			Model  string
 			Stream bool
+			Input  []struct {
+				Content []struct {
+					Type string
+					Text string
+				}
+			}
 		}
-		if json.NewDecoder(r.Body).Decode(&req) != nil || req.Model != "synthetic-model" || !req.Stream {
+		if json.NewDecoder(r.Body).Decode(&req) != nil || !req.Stream ||
+			len(req.Input) != 1 || len(req.Input[0].Content) != 1 ||
+			req.Input[0].Content[0].Type != "input_text" || req.Input[0].Content[0].Text == "" {
 			http.Error(w, "unexpected request", 400)
+			return
+		}
+		switch req.Model {
+		case "synthetic-restricted-model":
+			check(os.WriteFile(filepath.Join(dir, "restricted-model-probe"), nil, 0600))
+			if _, err := os.Stat(filepath.Join(dir, "hold-restricted-model-probe")); err == nil {
+				check(os.WriteFile(filepath.Join(dir, "held-model-probe"), nil, 0600))
+				select {
+				case <-r.Context().Done():
+					check(os.WriteFile(filepath.Join(dir, "canceled-model-probe"), nil, 0600))
+				case <-time.After(25 * time.Second):
+					http.Error(w, "fixture waited for client cancellation", http.StatusGatewayTimeout)
+				}
+				return
+			}
+			http.Error(w, "fixture rate limit", http.StatusTooManyRequests)
+			return
+		case "synthetic-model":
+		default:
+			http.Error(w, "unexpected model", http.StatusBadRequest)
 			return
 		}
 		w.Header().Set("Content-Type", "text/event-stream")

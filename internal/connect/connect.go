@@ -18,7 +18,10 @@ import (
 
 // Profile holds the personal materials assigned by the server. Its JSON field names
 // must also remain compatible with the v0.1 Windows DPAPI device record.
-type Profile struct{ DeviceName, BaseURL, Key, Model, SubscriptionURL string }
+type Profile struct {
+	DeviceName, BaseURL, Key, Model, SubscriptionURL string
+	AccountUsername                                  string `json:",omitempty"`
+}
 
 // DeviceConfig pairs the assigned profile with transient connection observations.
 type DeviceConfig struct {
@@ -160,6 +163,7 @@ func (c Client) Fetch(ctx context.Context, serverURL, deviceKey string) (DeviceC
 	var d struct {
 		Schema       int             `json:"schema_version"`
 		Device       string          `json:"device_name"`
+		Account      json.RawMessage `json:"account_username"`
 		Base         string          `json:"api_base_url"`
 		Key          string          `json:"api_key"`
 		Model        string          `json:"model"`
@@ -188,7 +192,13 @@ func (c Client) Fetch(ctx context.Context, serverURL, deviceKey string) (DeviceC
 			return config, invalid
 		}
 	}
-	config.Profile = Profile{DeviceName: d.Device, BaseURL: d.Base, Key: d.Key, Model: d.Model, SubscriptionURL: sub}
+	// Older servers omit the display name. Malformed optional metadata must
+	// not prevent use of the rest of an otherwise valid device profile.
+	var account string
+	if json.Unmarshal(d.Account, &account) != nil || !valid(account, 254) || account == deviceKey || account == d.Key {
+		account = ""
+	}
+	config.Profile = Profile{DeviceName: d.Device, AccountUsername: account, BaseURL: d.Base, Key: d.Key, Model: d.Model, SubscriptionURL: sub}
 	if resp.TLS != nil {
 		config.ClockSkew = keyDockClockSkew(resp.Header.Values("Date"), sent, received, received.Sub(sent))
 	}

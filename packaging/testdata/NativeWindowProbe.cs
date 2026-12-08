@@ -37,6 +37,8 @@ public static class KeyDockWindowProbe {
     [DllImport("user32.dll",CharSet=CharSet.Unicode)] private static extern bool GetMonitorInfo(IntPtr monitor,ref MonitorInfo info);
     [DllImport("user32.dll")] private static extern bool PrintWindow(IntPtr hwnd,IntPtr hdc,uint flags);
     [DllImport("user32.dll",CharSet=CharSet.Unicode)] private static extern int GetMenuString(IntPtr menu,uint pos,StringBuilder text,int len,uint byPosition);
+    [DllImport("user32.dll")] private static extern int GetMenuItemCount(IntPtr menu);
+    [DllImport("user32.dll")] private static extern uint GetMenuState(IntPtr menu,uint item,uint byPosition);
     [DllImport("user32.dll")] private static extern int GetSystemMetrics(int index);
     [DllImport("shell32.dll")] private static extern int Shell_NotifyIconGetRect(ref TrayItem id,out Rect box);
     [DllImport("dwmapi.dll")] private static extern int DwmFlush();
@@ -85,8 +87,10 @@ public static class KeyDockWindowProbe {
         return string.Format("session={0}, console={1}, station={2}, stationVisible={3}, desktop={4}, shell={5}, taskbar={6}/visible={7}, iconRect={8}, foreground={9}, GUIThread={10}/ok={11}/flags=0x{12:x}/active={13}/menuOwner={14}, nativeWindows:{15}",
             System.Diagnostics.Process.GetCurrentProcess().SessionId,WTSGetActiveConsoleSessionId(),ObjectName(station),(flags.flags&1)!=0,ObjectName(GetThreadDesktop(GetCurrentThreadId())),Describe(GetShellWindow()),Describe(taskbar),IsWindowVisible(taskbar),tray,Describe(GetForegroundWindow()),thread,got,info.flags,Describe(info.active),Describe(info.owner),windowClasses);
     }
-    public static IntPtr TrayPopup(IntPtr sink){
-        uint process;uint thread=GetWindowThreadProcessId(sink,out process);
+    public static IntPtr TrayPopup(IntPtr sink){return FindOwnedPopup(sink,"打开 KeyDock Connect");}
+    public static IntPtr WindowPopup(IntPtr owner){return FindOwnedPopup(owner,"软件下载");}
+    private static IntPtr FindOwnedPopup(IntPtr owner,string firstLabel){
+        uint process;uint thread=GetWindowThreadProcessId(owner,out process);
         var gui=new GuiInfo{size=(uint)Marshal.SizeOf(typeof(GuiInfo))};GetGUIThreadInfo(thread,ref gui);
         // 0x8000 is Windows' documented menu-class atom. FindWindowEx also
         // sees system popups omitted by the desktop-app-only EnumWindows API.
@@ -96,7 +100,7 @@ public static class KeyDockWindowProbe {
             if(h==IntPtr.Zero)break;
             if(!IsWindowVisible(h))continue;
             uint pid;uint tid=GetWindowThreadProcessId(h,out pid);
-            if(pid==process || tid==thread || (gui.owner==sink && MenuLabel(h,0)=="打开 KeyDock Connect"))return h;
+            if(pid==process || tid==thread || (gui.owner==owner && MenuLabel(h,0)==firstLabel))return h;
         }
         return IntPtr.Zero;
     }
@@ -140,7 +144,8 @@ public static class KeyDockWindowProbe {
         IntPtr found=IntPtr.Zero;
         EnumChildWindows(parent,(h,a)=>{var cls=Class(h).ToLowerInvariant();var style=GetStyle(h,-16);
             bool editable=cls=="edit";
-            bool hits=(kind=="button" || kind=="any-button") ? cls=="button" && Text(h)==caption && (kind=="any-button" || IsWindowEnabled(h))
+            bool hits=(kind=="button" || kind=="any-button" || kind=="visible-button") ? cls=="button" && Text(h)==caption &&
+                    (kind=="any-button" || IsWindowVisible(h) && (kind=="visible-button" || IsWindowEnabled(h)))
                 : kind=="proxy-mode" ? cls=="combobox" && IsWindowVisible(h) && IsWindowEnabled(h) &&
                     ComboItem(h,0)=="系统代理" && ComboItem(h,1)=="TUN（虚拟网卡）"
                 : kind=="server" ? editable && (style & 36)==0
@@ -149,6 +154,17 @@ public static class KeyDockWindowProbe {
                     (kind=="label" && Text(h)==caption || kind=="label-prefix" && Text(h).StartsWith(caption,StringComparison.Ordinal));
             if(!hits)return true;
             found=h;return false;},IntPtr.Zero);
+        return found;
+    }
+    public static bool HasVisibleModelRows(IntPtr window,int count){
+        const uint getItemCount=0x1004; // LVM_GETITEMCOUNT
+        bool found=false;
+        EnumChildWindows(window,(h,a)=>{
+            if(!Class(h).Equals("SysListView32",StringComparison.OrdinalIgnoreCase) || !IsWindowVisible(h))return true;
+            IntPtr rows;
+            found=Send(h,getItemCount,IntPtr.Zero,IntPtr.Zero,TimedFlags,750,out rows)!=IntPtr.Zero && rows.ToInt64()==count;
+            return !found;
+        },IntPtr.Zero);
         return found;
     }
     // Look for a value on the stage's visual row. This also works when the
@@ -389,7 +405,58 @@ public static class KeyDockWindowProbe {
         uint process;GetWindowThreadProcessId(sink,out process);AllowSetForegroundWindow(process);
         if(!Post(sink,0x403,(IntPtr)((x & 65535)|((y & 65535)<<16)),(IntPtr)0x7B))throw new Exception("Could not post shell context menu callback");
     }
-    public static string MenuLabel(IntPtr pop,int index){var s=new StringBuilder(200);IntPtr menu;if(Send(pop,0x1e1,IntPtr.Zero,IntPtr.Zero,TimedFlags,1200,out menu)==IntPtr.Zero)throw new TimeoutException("Native tray menu did not respond");GetMenuString(menu,(uint)index,s,s.Capacity,0x400);return s.ToString();}
+    private const uint MenuByPosition=0x400;
+    private const uint MenuUnavailable=0x803; // MF_SEPARATOR | MF_DISABLED | MF_GRAYED
+    private static IntPtr PopupMenu(IntPtr popup){
+        IntPtr menu;
+        if(Send(popup,0x1e1,IntPtr.Zero,IntPtr.Zero,TimedFlags,1200,out menu)==IntPtr.Zero || menu==IntPtr.Zero)
+            throw new TimeoutException("Native popup menu did not respond");
+        return menu;
+    }
+    private static string ReadMenuLabel(IntPtr menu,int index){
+        var label=new StringBuilder(200);
+        GetMenuString(menu,(uint)index,label,label.Capacity,MenuByPosition);
+        return label.ToString();
+    }
+    public static string MenuLabel(IntPtr popup,int index){return ReadMenuLabel(PopupMenu(popup),index);}
+    public static string[] MenuLabels(IntPtr popup){
+        var menu=PopupMenu(popup);
+        var count=GetMenuItemCount(menu);
+        if(count<0)throw new Exception("Could not count native popup menu items");
+        var labels=new string[count];
+        for(int index=0;index<count;index++) labels[index]=ReadMenuLabel(menu,index);
+        return labels;
+    }
+    private static bool MenuItemEnabled(IntPtr menu,int index){
+        return (GetMenuState(menu,(uint)index,MenuByPosition)&MenuUnavailable)==0;
+    }
+    public static bool IsMenuItemEnabled(IntPtr popup,int index){return MenuItemEnabled(PopupMenu(popup),index);}
+    public static void ChooseMenuItem(IntPtr popup,string label){
+        var menu=PopupMenu(popup);
+        int count=GetMenuItemCount(menu), index=0;
+        for(;index<count;index++) if(ReadMenuLabel(menu,index)==label)break;
+        if(index>=count || !MenuItemEnabled(menu,index))throw new Exception("Native popup action unavailable: "+label);
+
+        var priorDpi=SetThreadDpiAwarenessContext((IntPtr)(-4));
+        try {
+            Rect bounds;
+            if(GetMenuItemRect(IntPtr.Zero,menu,(uint)index,out bounds)){
+                var point=new Point((bounds.left+bounds.right)/2,(bounds.top+bounds.bottom)/2);
+                if(WindowFromPoint(point)==popup && MouseClick(point,false))return;
+            }
+        }finally{
+            if(priorDpi!=IntPtr.Zero)SetThreadDpiAwarenessContext(priorDpi);
+        }
+
+        // CI can expose native menus without a hittable desktop surface.
+        bool last=index==count-1;
+        if(!Post(popup,0x100,(IntPtr)(last?0x23:0x24),IntPtr.Zero))throw new Exception("Could not focus the edge of the popup menu");
+        for(int preceding=0;!last && preceding<index;preceding++){
+            if(ReadMenuLabel(menu,preceding).Length>0 && !Post(popup,0x100,(IntPtr)0x28,IntPtr.Zero))
+                throw new Exception("Could not move through the native popup menu");
+        }
+        if(!Post(popup,0x100,(IntPtr)0x0d,IntPtr.Zero))throw new Exception("Could not select the native popup action: "+label);
+    }
     public static void ExitViaMenu(IntPtr pop){
         IntPtr menu;Rect r;
         if(Send(pop,0x1e1,IntPtr.Zero,IntPtr.Zero,TimedFlags,1200,out menu)!=IntPtr.Zero &&

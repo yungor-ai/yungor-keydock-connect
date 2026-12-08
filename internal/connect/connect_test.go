@@ -3,6 +3,7 @@ package connect
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -10,6 +11,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 const device = "fixture-device-key"
@@ -60,6 +62,38 @@ func TestFetchScopedDevice(t *testing.T) {
 	delete(expected, "subscription_url")
 	if _, err := fetch(); err == nil {
 		t.Fatal("omitted subscription field accepted")
+	}
+}
+
+func TestFetchOptionalAccountUsername(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		value any
+		want  string
+	}{
+		{name: "account", value: "demo-user", want: "demo-user"},
+		{name: "older server"},
+		{name: "wrong type", value: 10},
+		{name: "control character", value: "demo\nuser"},
+		{name: "surrounding spaces", value: " demo-user "},
+		{name: "oversized", value: strings.Repeat("u", 255)},
+		{name: "device key", value: device},
+		{name: "API key", value: api},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reply := registration()
+			if tc.value != nil {
+				reply["account_username"] = tc.value
+			}
+			s := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				json.NewEncoder(w).Encode(reply)
+			}))
+			defer s.Close()
+			got, err := (Client{HTTP: s.Client()}).Fetch(t.Context(), s.URL, device)
+			if err != nil || got.AccountUsername != tc.want {
+				t.Fatalf("account username = %q, error = %v", got.AccountUsername, err)
+			}
+		})
 	}
 }
 
@@ -199,6 +233,55 @@ func TestModelRequiresCompletedNonemptyGeneration(t *testing.T) {
 			err := (Client{HTTP: s.Client()}).TestModel(context.Background(), Profile{Key: api, Model: "assigned-model", BaseURL: s.URL + "/prefix/v1/"})
 			if (err == nil) != tc.success || err != nil && strings.Contains(err.Error(), api) {
 				t.Fatalf("unexpected result %v", err)
+			}
+		})
+	}
+}
+
+type modelTestTransport func(*http.Request) (*http.Response, error)
+
+func (transport modelTestTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	return transport(req)
+}
+
+type pendingModelBody struct {
+	ctx     context.Context
+	started chan struct{}
+}
+
+func (body pendingModelBody) Read([]byte) (int, error) {
+	close(body.started)
+	<-body.ctx.Done()
+	return 0, body.ctx.Err()
+}
+
+func (pendingModelBody) Close() error { return nil }
+
+func TestModelKeepsCancellationWhileReadingResponse(t *testing.T) {
+	for _, contentType := range []string{"application/json", "text/event-stream"} {
+		t.Run(contentType, func(t *testing.T) {
+			started := make(chan struct{})
+			client := Client{HTTP: &http.Client{Transport: modelTestTransport(func(req *http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{contentType}},
+					Body:       pendingModelBody{ctx: req.Context(), started: started},
+				}, nil
+			})}}
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			done := make(chan error, 1)
+			go func() {
+				done <- client.TestModel(ctx, Profile{BaseURL: "https://fixture.example.test", Key: api, Model: "fixture-model"})
+			}()
+			select {
+			case <-started:
+				cancel()
+			case <-ctx.Done():
+				t.Fatal("response body was not read")
+			}
+			if err := <-done; !errors.Is(err, context.Canceled) {
+				t.Fatalf("reading the response obscured cancellation: %v", err)
 			}
 		})
 	}

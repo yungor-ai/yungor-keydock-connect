@@ -29,11 +29,13 @@ enum {
 void kdRunWindow(void);
 void kdShowError(const char *message);
 void kdReopenWindow(void);
-void kdSetState(const char *server, const char *device, const char *activeModel,
+void kdSetState(const char *server, const char *device, const char *account, const char *activeModel,
                 const char *assignedModel, const char *modelOptions, const char *modelOptionsError,
                 unsigned long long modelEnrollment, int paired, int restorable, int subscription, int proxyMode,
                 const char *updatedAt, int refreshFailed);
 void kdChangeModelRefreshes(int change);
+void kdSetModelChecks(const char *checks, int running);
+void kdFinishModelChecks(const char *message, int failed);
 void kdSetCheck(int row, const char *status, const char *message, const char *hint);
 void kdSetProxyApprovalProgress(int waiting);
 void kdFinishOperation(const char *message, int failed);

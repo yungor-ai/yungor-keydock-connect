@@ -10,7 +10,13 @@ import (
 
 // Write replaces path with data using permissions perm. The parent directory
 // is created when missing, and the data is flushed to disk before the rename.
-func Write(path string, data []byte, perm fs.FileMode) (err error) {
+func Write(path string, data []byte, perm fs.FileMode) error {
+	return WriteBeforeReplace(path, data, perm, nil)
+}
+
+// WriteBeforeReplace runs beforeReplace after the temporary file is complete,
+// immediately before replacing path. A callback error leaves path untouched.
+func WriteBeforeReplace(path string, data []byte, perm fs.FileMode, beforeReplace func() error) (err error) {
 	if err = os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 		return err
 	}
@@ -30,6 +36,11 @@ func Write(path string, data []byte, perm fs.FileMode) (err error) {
 	}
 	if closeErr != nil {
 		return closeErr
+	}
+	if beforeReplace != nil {
+		if err = beforeReplace(); err != nil {
+			return err
+		}
 	}
 	return replace(f.Name(), path)
 }

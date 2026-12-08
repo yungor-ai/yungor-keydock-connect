@@ -53,7 +53,10 @@ func (p *fixtureProxy) Refresh(_ context.Context, s string) error {
 	return p.refreshErr
 }
 
-var assigned = connect.Profile{DeviceName: "合成设备", Key: "model-test-key", BaseURL: "https://model.example.test/v1", Model: "model-test", SubscriptionURL: "https://ss.example.test/sub/test-private"}
+var assigned = connect.Profile{
+	DeviceName: "合成设备", AccountUsername: "fixture-account", Key: "model-test-key",
+	BaseURL: "https://model.example.test/v1", Model: "model-test", SubscriptionURL: "https://ss.example.test/sub/test-private",
+}
 
 const address = "https://keydock.example.test"
 const enrollmentKey = "device-only-test-secret"
@@ -118,7 +121,7 @@ func TestNativeEnrollmentLifecycle(t *testing.T) {
 		t.Fatal("diagnostics activated system proxy or used wrong subscription")
 	}
 	state := c.State()
-	if !state.Paired || !state.Configured || state.ServerURL != address || state.Device != assigned.DeviceName {
+	if !state.Paired || !state.Configured || state.ServerURL != address || state.Device != assigned.DeviceName || state.Account != assigned.AccountUsername {
 		t.Fatal("unexpected state")
 	}
 	info, _ := json.Marshal(state)
@@ -131,9 +134,15 @@ func TestNativeEnrollmentLifecycle(t *testing.T) {
 			t.Fatal("credential exposed")
 		}
 	}
+	if bytes.Contains(data, []byte(assigned.AccountUsername)) {
+		t.Fatal("account username was saved unencrypted")
+	}
 	reopened, err := NewController(c.home, c.stateDir, p, c.ops, diagnostics.New(c.stateDir))
 	if err != nil {
 		t.Fatal(err)
+	}
+	if reopened.State().Account != assigned.AccountUsername {
+		t.Fatal("reopening the saved enrollment lost the account username")
 	}
 	if err = reopened.Connect(context.Background(), address, "", nil); err != nil {
 		t.Fatal(err)
@@ -243,7 +252,7 @@ func TestExportDiagnosticsAfterProxyFailure(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, private := range []string{assigned.Key, assigned.SubscriptionURL, enrollmentKey, address, assigned.BaseURL, assigned.DeviceName, c.home} {
+	for _, private := range []string{assigned.Key, assigned.SubscriptionURL, enrollmentKey, address, assigned.BaseURL, assigned.DeviceName, assigned.AccountUsername, c.home} {
 		if bytes.Contains(raw, []byte(private)) {
 			t.Fatal("diagnostics include private device data")
 		}
@@ -362,7 +371,9 @@ func TestSubscriptionRefreshOnlyUsesActiveModeAndEnrollment(t *testing.T) {
 
 func TestUnpairedV1ProfileAndApplyFailure(t *testing.T) {
 	c, p := deviceTest(t)
-	b, _ := json.Marshal(assigned)
+	legacy := assigned
+	legacy.AccountUsername = ""
+	b, _ := json.Marshal(legacy)
 	raw, _ := sealTest(b)
 	if err := os.WriteFile(filepath.Join(c.stateDir, "device.bin"), raw, 0600); err != nil {
 		t.Fatal(err)
@@ -371,7 +382,7 @@ func TestUnpairedV1ProfileAndApplyFailure(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if old.State().Device != assigned.DeviceName || old.State().Paired {
+	if old.State().Device != assigned.DeviceName || old.State().Paired || old.State().Account != "" {
 		t.Fatal("legacy profile not recognized")
 	}
 	old.ops.Apply = func(string, string, string, string, string) error { return errors.New("配置冲突") }
@@ -379,6 +390,28 @@ func TestUnpairedV1ProfileAndApplyFailure(t *testing.T) {
 	err = old.Connect(context.Background(), address, enrollmentKey, func(v Check) { seen[v.Stage] = v.Status })
 	if err == nil || seen["codex"] != "failed" || seen["model"] != "skipped" || seen["proxy"] != "ok" {
 		t.Fatal("local config error hidden")
+	}
+}
+
+func TestResyncExistingEnrollmentFillsAccountUsername(t *testing.T) {
+	c, p := deviceTest(t)
+	legacy := assigned
+	legacy.AccountUsername = ""
+	if err := c.saveEnrollment(enrollment{Profile: legacy, ServerURL: address, DeviceKey: enrollmentKey}); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := NewController(c.home, c.stateDir, p, c.ops, diagnostics.New(c.stateDir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if state := reopened.State(); !state.Paired || state.Device != assigned.DeviceName || state.Account != "" {
+		t.Fatal("older enrollment did not load with its saved device")
+	}
+	if err := reopened.Connect(t.Context(), address, "", nil); err != nil {
+		t.Fatal(err)
+	}
+	if reopened.State().Account != assigned.AccountUsername {
+		t.Fatal("syncing the saved enrollment did not pick up the account username")
 	}
 }
 
@@ -396,6 +429,7 @@ func TestRecheckAccessUsesSavedDeviceWithoutChangingSetup(t *testing.T) {
 	p.mode = proxy.ModeSystem
 	p.tested = ""
 	latest := assigned
+	latest.AccountUsername = "renamed-fixture-account"
 	latest.SubscriptionURL += "/new"
 	fetches := 0
 	c.ops.Fetch = func(_ context.Context, server, key string) (connect.DeviceConfig, error) {

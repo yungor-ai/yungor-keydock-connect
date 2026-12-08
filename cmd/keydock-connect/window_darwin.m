@@ -8,18 +8,36 @@
 
 static NSString *const reopenNotification = @"ai.yungor.keydock-connect.reopen";
 
-@interface KDWindowController : NSObject <NSApplicationDelegate, NSWindowDelegate>
+@interface KDWindowController : NSObject <NSApplicationDelegate, NSWindowDelegate, NSTableViewDataSource, NSTableViewDelegate>
 @property NSWindow *window;
 @property NSStatusItem *statusItem;
 @property NSTextField *server;
 @property NSSecureTextField *deviceKey;
-@property NSTextField *device;
+@property NSTextField *identity;
 @property NSTextField *pairingStatus;
+@property NSTextField *connectionGuidance;
 @property NSTextField *connectionNotice;
+@property NSView *modelCard;
+@property NSView *modelContent;
+@property NSButton *modelDisclosure;
+@property NSTextField *modelSummary;
 @property NSStackView *modelControls;
 @property NSPopUpButton *modelPicker;
 @property NSButton *refreshModelsButton;
 @property NSButton *saveModelButton;
+@property NSButton *modelCheckOpenButton;
+@property NSWindow *modelCheckWindow;
+@property NSButton *modelCheckCloseButton;
+@property NSTableView *modelCheckTable;
+@property NSButton *modelCheckButton;
+@property NSArray<NSDictionary *> *modelChecks;
+@property NSTextField *modelCheckCatalogNotice;
+@property NSTextField *modelCheckDetail;
+@property NSTextField *modelCheckNotice;
+@property NSDateFormatter *modelCheckTimeFormat;
+@property NSISO8601DateFormatter *modelCheckTimeParser;
+@property BOOL modelChecksRunning;
+@property BOOL modelChecksStopping;
 @property NSTextField *modelDetails;
 @property NSTextField *modelNotice;
 @property NSString *assignedModel;
@@ -34,7 +52,10 @@ static NSString *const reopenNotification = @"ai.yungor.keydock-connect.reopen";
 @property NSTextField *proxyUpdated;
 @property NSTextField *proxyNotice;
 @property NSTextField *accessNotice;
-@property NSTextField *codexFolderNotice;
+@property NSView *checkContent;
+@property NSButton *checkDisclosure;
+@property NSTextField *checkSummary;
+@property NSMutableDictionary<NSNumber *, NSString *> *checkOutcomes;
 @property NSTextField *toolsNotice;
 @property NSTextField *operationNotice;
 @property NSTextField *hint;
@@ -42,15 +63,16 @@ static NSString *const reopenNotification = @"ai.yungor.keydock-connect.reopen";
 @property NSArray<NSTextField *> *checkStatus;
 @property NSArray<NSTextField *> *checkDetails;
 @property NSButton *connectButton;
-@property NSButton *softwareButton;
-@property NSButton *updateButton;
 @property NSButton *accessCheckButton;
-@property NSButton *codexFolderButton;
 @property NSButton *networkCheckButton;
 @property NSPopUpButton *proxyModePicker;
 @property NSButton *proxyButton;
+@property NSPopUpButton *moreActions;
+@property NSMenuItem *softwareItem;
+@property NSMenuItem *updateItem;
+@property NSMenuItem *codexFolderItem;
+@property NSMenuItem *exportItem;
 @property NSMenuItem *restoreItem;
-@property NSButton *exportButton;
 @property int proxyMode;
 @property BOOL busy;
 @property BOOL quitting;
@@ -178,9 +200,16 @@ static NSGridView *rows(NSArray<NSView *> *views, CGFloat spacing) {
     return result;
 }
 
-static void showRow(NSView *view, BOOL show) {
+static NSGridRow *gridRow(NSView *view) {
     NSGridView *grid = (NSGridView *)view.superview;
-    [grid cellForView:view].row.hidden = !show;
+    return [grid cellForView:view].row;
+}
+
+static BOOL showRow(NSView *view, BOOL show) {
+    NSGridRow *row = gridRow(view);
+    if (row.hidden == !show) return NO;
+    row.hidden = !show;
+    return YES;
 }
 
 static NSArray<NSString *> *checkDescriptions(void) {
@@ -206,6 +235,12 @@ static NSGridView *checkGrid(NSArray<NSArray<NSView *> *> *checks, NSUInteger st
     NSButton *button = [NSButton buttonWithTitle:title target:self action:action];
     button.bezelStyle = NSBezelStyleRounded;
     return button;
+}
+
+- (NSMenuItem *)addTool:(NSString *)title action:(SEL)action toMenu:(NSMenu *)menu {
+    NSMenuItem *item = [menu addItemWithTitle:title action:action keyEquivalent:@""];
+    item.target = self;
+    return item;
 }
 
 - (void)installMenu {
@@ -253,7 +288,7 @@ static NSGridView *checkGrid(NSArray<NSArray<NSView *> *> *checks, NSUInteger st
 
 - (void)applicationDidFinishLaunching:(NSNotification *)notification {
     [self installMenu];
-    self.window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 700, 700)
+    self.window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 700, 600)
                                               styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
                                                         NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable
                                                 backing:NSBackingStoreBuffered defer:NO];
@@ -278,8 +313,13 @@ static NSGridView *checkGrid(NSArray<NSArray<NSView *> *> *checks, NSUInteger st
     [icon.widthAnchor constraintEqualToConstant:44].active = YES;
     [icon.heightAnchor constraintEqualToConstant:44].active = YES;
     NSTextField *title = label(@"KeyDock Connect", 23, NSFontWeightSemibold, primary);
+    self.identity = label(@"", 13, NSFontWeightRegular, secondary);
+    self.identity.accessibilityIdentifier = @"keydock.device-identity";
+    singleLine(self.identity);
+    self.identity.hidden = YES;
+    NSStackView *headerTitle = stack(@[title, self.identity], NSUserInterfaceLayoutOrientationVertical, 2);
     self.pairingStatus = label(@"正在读取设备授权…", 13, NSFontWeightMedium, secondary);
-    KDSurface *header = surface(stack(@[icon, title, [NSView new], self.pairingStatus],
+    KDSurface *header = surface(stack(@[icon, headerTitle, [NSView new], self.pairingStatus],
                                      NSUserInterfaceLayoutOrientationHorizontal, 12), teal, NSEdgeInsetsMake(10, 22, 10, 22));
 
     self.server = [NSTextField textFieldWithString:@""];
@@ -306,17 +346,11 @@ static NSGridView *checkGrid(NSArray<NSArray<NSView *> *> *checks, NSUInteger st
     form.distribution = NSStackViewDistributionFill;
     form.alignment = NSLayoutAttributeBottom;
     [serverField.widthAnchor constraintEqualToAnchor:keyField.widthAnchor].active = YES;
-    self.softwareButton = [self button:@"软件下载" action:@selector(openSoftware:)];
-    self.softwareButton.toolTip = @"在浏览器打开此服务器的软件下载页面";
-    self.softwareButton.accessibilityIdentifier = @"keydock.software";
-    self.updateButton = [self button:@"检查更新" action:@selector(checkUpdate:)];
-    self.updateButton.accessibilityIdentifier = @"keydock.check-update";
-    self.device = label(@"请输入管理员提供的服务器地址和设备密钥。", 13, NSFontWeightRegular, secondary);
-    singleLine(self.device);
+    self.connectionGuidance = wrappedLabel(@"请输入管理员提供的服务器地址和设备密钥。", 13, secondary);
     self.connectionNotice = wrappedLabel(@"", 13, secondary);
     self.connectionNotice.accessibilityIdentifier = @"keydock.connection-notice";
     NSEdgeInsets sectionInsets = NSEdgeInsetsMake(13, 18, 14, 18);
-    KDSurface *connection = surface(rows(@[heading(@"设备接入"), self.device, form, self.connectionNotice], 7),
+    KDSurface *connection = surface(rows(@[heading(@"设备接入"), self.connectionGuidance, form, self.connectionNotice], 7),
                                     card, sectionInsets);
     connection.cornerRadius = 10;
     showRow(self.connectionNotice, NO);
@@ -324,7 +358,11 @@ static NSGridView *checkGrid(NSArray<NSArray<NSView *> *> *checks, NSUInteger st
     self.accessCheckButton = [self button:@"重新检查接入" action:@selector(recheckAccess:)];
     self.accessCheckButton.toolTip = @"使用已保存的设备授权检查 Codex 配置、模型和代理节点";
     self.accessCheckButton.accessibilityIdentifier = @"keydock.recheck-access";
-    NSStackView *checkHeader = stack(@[heading(@"连接检查"), [NSView new], self.accessCheckButton],
+    self.checkSummary = label(@"尚未检查", 13, NSFontWeightRegular, secondary);
+    self.checkDisclosure = [self button:@"查看详情" action:@selector(toggleChecks:)];
+    self.checkDisclosure.accessibilityIdentifier = @"keydock.check-details";
+    self.checkOutcomes = [NSMutableDictionary new];
+    NSStackView *checkHeader = stack(@[heading(@"连接检查"), self.checkSummary, [NSView new], self.checkDisclosure],
                                      NSUserInterfaceLayoutOrientationHorizontal, 8);
     self.accessNotice = wrappedLabel(@"", 13, secondary);
     self.accessNotice.accessibilityIdentifier = @"keydock.access-notice";
@@ -344,13 +382,29 @@ static NSGridView *checkGrid(NSArray<NSArray<NSView *> *> *checks, NSUInteger st
     self.saveModelButton = [self button:@"保存模型" action:@selector(saveModel:)];
     self.saveModelButton.accessibilityIdentifier = @"keydock.save-model";
     self.saveModelButton.toolTip = @"将选中的模型保存为本机 Codex 的默认模型";
-    self.modelControls = stack(@[label(@"本机默认模型", 13, NSFontWeightRegular, primary), self.modelPicker,
-                                 self.refreshModelsButton, self.saveModelButton], NSUserInterfaceLayoutOrientationHorizontal, 8);
+    self.modelCheckOpenButton = [self button:@"模型检测…" action:@selector(openModelChecks:)];
+    self.modelCheckOpenButton.accessibilityIdentifier = @"keydock.model-check-open";
+    self.modelControls = stack(@[self.modelPicker, [NSView new], self.refreshModelsButton, self.saveModelButton, self.modelCheckOpenButton],
+                               NSUserInterfaceLayoutOrientationHorizontal, 8);
     self.modelControls.distribution = NSStackViewDistributionFill;
     self.modelDetails = wrappedLabel(@"", 12, secondary);
     self.modelDetails.accessibilityIdentifier = @"keydock.model-details";
     self.modelNotice = wrappedLabel(@"", 13, secondary);
     self.modelNotice.accessibilityIdentifier = @"keydock.model-notice";
+    self.modelSummary = label(@"待核对", 13, NSFontWeightRegular, secondary);
+    singleLine(self.modelSummary);
+    self.modelDisclosure = [self button:@"查看模型" action:@selector(toggleModel:)];
+    self.modelDisclosure.accessibilityIdentifier = @"keydock.model-details-toggle";
+    NSStackView *modelHeader = stack(@[heading(@"本机默认模型"), self.modelSummary, [NSView new], self.modelDisclosure],
+                                     NSUserInterfaceLayoutOrientationHorizontal, 8);
+    [self buildModelCheckWindow];
+    self.modelContent = rows(@[self.modelControls, self.modelDetails, self.modelNotice], 7);
+    KDSurface *modelCard = surface(rows(@[modelHeader, self.modelContent], 7), card, sectionInsets);
+    modelCard.cornerRadius = 10;
+    self.modelCard = modelCard;
+    showRow(self.modelContent, NO);
+    showRow(self.modelNotice, NO);
+
     NSMutableArray<NSArray<NSView *> *> *results = [NSMutableArray new];
     NSMutableArray<NSTextField *> *statuses = [NSMutableArray new];
     NSMutableArray<NSTextField *> *details = [NSMutableArray new];
@@ -369,12 +423,8 @@ static NSGridView *checkGrid(NSArray<NSArray<NSView *> *> *checks, NSUInteger st
     self.checkStatus = statuses;
     self.checkDetails = details;
     NSTextField *accessHeading = label(@"设备接入检测", 13, NSFontWeightSemibold, primary);
-    self.codexFolderButton = [self button:@"打开配置文件夹" action:@selector(openCodexConfigFolder:)];
-    self.codexFolderButton.toolTip = @"在访达中打开 Codex 的 config.toml 所在文件夹";
-    self.codexFolderButton.accessibilityIdentifier = @"keydock.codex-config-folder";
-    NSStackView *accessHeader = stack(@[accessHeading, [NSView new], self.codexFolderButton],
+    NSStackView *accessHeader = stack(@[accessHeading, [NSView new], self.accessCheckButton],
                                       NSUserInterfaceLayoutOrientationHorizontal, 8);
-    self.codexFolderNotice = wrappedLabel(@"", 13, secondary);
     self.hint = wrappedLabel(@"", 13, primary);
     NSTextField *troubleshootingTitle = label(@"代理故障排查", 13, NSFontWeightSemibold, primary);
     KDSurface *troubleshooting = surface(column(@[troubleshootingTitle, self.hint], 4), warning, NSEdgeInsetsMake(7, 10, 8, 10));
@@ -383,21 +433,16 @@ static NSGridView *checkGrid(NSArray<NSArray<NSView *> *> *checks, NSUInteger st
     self.networkCheckButton = [self button:@"重新检测网络" action:@selector(recheckNetwork:)];
     self.networkCheckButton.toolTip = @"通过当前网络重新检测 Google 和出口 IPv4";
     NSTextField *networkHeading = label(@"网络访问检测", 13, NSFontWeightSemibold, primary);
-    NSTextField *networkProtocol = label(@"TCP HTTPS", 11, NSFontWeightMedium, secondary);
-    NSStackView *networkHeader = stack(@[networkHeading, networkProtocol, [NSView new], self.networkCheckButton],
+    NSStackView *networkHeader = stack(@[networkHeading, [NSView new], self.networkCheckButton],
                                       NSUserInterfaceLayoutOrientationHorizontal, 8);
     KDSurface *divider = surface(nil, badge, NSEdgeInsetsMake(0, 0, 0, 0));
     [divider.heightAnchor constraintEqualToConstant:1].active = YES;
-    KDSurface *checkCard = surface(rows(@[checkHeader, self.accessNotice, self.modelControls, self.modelDetails, self.modelNotice,
-                                         accessHeader, self.codexFolderNotice, checkGrid(results, KD_CHECK_DEVICE, KD_CHECK_GOOGLE),
-                                         troubleshooting, divider, networkHeader, checkGrid(results, KD_CHECK_GOOGLE, stages.count)], 7),
-                                  card, sectionInsets);
+    self.checkContent = rows(@[accessHeader, self.accessNotice, checkGrid(results, KD_CHECK_DEVICE, KD_CHECK_GOOGLE),
+                              troubleshooting, divider, networkHeader, checkGrid(results, KD_CHECK_GOOGLE, stages.count)], 7);
+    KDSurface *checkCard = surface(rows(@[checkHeader, self.checkContent], 7), card, sectionInsets);
     checkCard.cornerRadius = 10;
+    showRow(self.checkContent, NO);
     showRow(self.accessNotice, NO);
-    showRow(self.codexFolderNotice, NO);
-    showRow(self.modelControls, NO);
-    showRow(self.modelDetails, NO);
-    showRow(self.modelNotice, NO);
     showRow(troubleshooting, NO);
 
     self.proxyTitle = label(@"未启用", 13, NSFontWeightSemibold, secondary);
@@ -424,7 +469,8 @@ static NSGridView *checkGrid(NSArray<NSArray<NSView *> *> *checks, NSUInteger st
     showRow(self.proxyUpdated, NO);
     showRow(self.proxyNotice, NO);
 
-    NSStackView *body = column(@[connection, proxyCard, checkCard], 10);
+    NSGridView *body = rows(@[connection, proxyCard, self.modelCard, checkCard], 10);
+    showRow(self.modelCard, NO);
     KDSurface *document = surface(body, page, NSEdgeInsetsMake(12, 16, 12, 16));
     NSScrollView *scroll = [NSScrollView new];
     scroll.drawsBackground = NO;
@@ -439,24 +485,28 @@ static NSGridView *checkGrid(NSArray<NSArray<NSView *> *> *checks, NSUInteger st
         [document.widthAnchor constraintEqualToAnchor:scroll.contentView.widthAnchor]
     ]];
 
-    self.exportButton = [self button:@"导出诊断日志" action:@selector(exportLog:)];
-    self.exportButton.toolTip = @"保存连接诊断结果，便于交给管理员排查";
-    self.exportButton.accessibilityIdentifier = @"keydock.export-diagnostics";
     self.toolsNotice = wrappedLabel(@"", 13, secondary);
     self.toolsNotice.maximumNumberOfLines = 3;
     self.toolsNotice.lineBreakMode = NSLineBreakByTruncatingTail;
     self.toolsNotice.accessibilityIdentifier = @"keydock.notice";
     NSPopUpButton *more = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:YES];
+    self.moreActions = more;
     [more addItemWithTitle:@"更多操作"];
     more.accessibilityLabel = @"更多操作";
+    more.accessibilityIdentifier = @"keydock.more-actions";
     more.menu.autoenablesItems = NO;
-    self.restoreItem = [more.menu addItemWithTitle:@"恢复原 Codex 配置" action:@selector(restore:) keyEquivalent:@""];
-    self.restoreItem.target = self;
+    self.softwareItem = [self addTool:@"软件下载" action:@selector(openSoftware:) toMenu:more.menu];
+    self.updateItem = [self addTool:@"检查更新" action:@selector(checkUpdate:) toMenu:more.menu];
+    [more.menu addItem:NSMenuItem.separatorItem];
+    self.codexFolderItem = [self addTool:@"打开 Codex 配置文件夹" action:@selector(openCodexConfigFolder:) toMenu:more.menu];
+    self.exportItem = [self addTool:@"导出诊断日志" action:@selector(exportLog:) toMenu:more.menu];
+    [more.menu addItem:NSMenuItem.separatorItem];
+    self.restoreItem = [self addTool:@"恢复原 Codex 配置" action:@selector(restore:) toMenu:more.menu];
     NSMenuItem *quit = [more.menu addItemWithTitle:@"退出接入助手" action:@selector(terminate:) keyEquivalent:@""];
     quit.target = NSApp;
     NSTextField *menuBarHint = label(@"关闭窗口后可从菜单栏打开", 12, NSFontWeightRegular, secondary);
     singleLine(menuBarHint);
-    NSStackView *tools = stack(@[self.softwareButton, self.updateButton, self.exportButton, [NSView new], menuBarHint, more],
+    NSStackView *tools = stack(@[menuBarHint, [NSView new], more],
                                NSUserInterfaceLayoutOrientationHorizontal, 8);
     KDSurface *footer = surface(rows(@[self.toolsNotice, tools], 5), card, NSEdgeInsetsMake(7, 20, 7, 16));
     showRow(self.toolsNotice, NO);
@@ -477,21 +527,7 @@ static NSGridView *checkGrid(NSArray<NSArray<NSView *> *> *checks, NSUInteger st
     ]];
 
     self.window.autorecalculatesKeyViewLoop = NO;
-    self.server.nextKeyView = self.deviceKey;
-    self.deviceKey.nextKeyView = self.connectButton;
-    self.connectButton.nextKeyView = self.proxyModePicker;
-    self.proxyModePicker.nextKeyView = self.proxyButton;
-    self.proxyButton.nextKeyView = self.accessCheckButton;
-    self.accessCheckButton.nextKeyView = self.modelPicker;
-    self.modelPicker.nextKeyView = self.refreshModelsButton;
-    self.refreshModelsButton.nextKeyView = self.saveModelButton;
-    self.saveModelButton.nextKeyView = self.codexFolderButton;
-    self.codexFolderButton.nextKeyView = self.networkCheckButton;
-    self.networkCheckButton.nextKeyView = self.softwareButton;
-    self.softwareButton.nextKeyView = self.updateButton;
-    self.updateButton.nextKeyView = self.exportButton;
-    self.exportButton.nextKeyView = more;
-    more.nextKeyView = self.server;
+    [self updateKeyViewLoop];
 
     self.busy = YES;
     [self updateButtons];
@@ -502,6 +538,159 @@ static NSGridView *checkGrid(NSArray<NSArray<NSView *> *> *checks, NSUInteger st
                                              suspensionBehavior:NSNotificationSuspensionBehaviorDeliverImmediately];
     [NSTimer scheduledTimerWithTimeInterval:3 target:self selector:@selector(pollProxy:) userInfo:nil repeats:YES];
     kdMacReady();
+}
+
+- (void)buildModelCheckWindow {
+    self.modelCheckWindow = [[NSPanel alloc] initWithContentRect:NSMakeRect(0, 0, 504, 370)
+                                                      styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable
+                                                        backing:NSBackingStoreBuffered defer:NO];
+    self.modelCheckWindow.title = @"模型检测";
+    self.modelCheckWindow.delegate = self;
+    self.modelCheckWindow.releasedWhenClosed = NO;
+    self.modelCheckCloseButton = [self button:@"关闭" action:@selector(closeModelChecks:)];
+    self.modelCheckCloseButton.accessibilityIdentifier = @"keydock.model-check-close";
+    self.modelCheckCloseButton.keyEquivalent = @"\e";
+    self.modelCheckButton = [self button:@"检测全部" action:@selector(toggleModelChecks:)];
+    self.modelCheckButton.accessibilityIdentifier = @"keydock.model-check-run";
+    self.modelCheckButton.toolTip = @"用当前设备授权依次测试网关列出的模型";
+    NSTextField *help = wrappedLabel(@"使用当前设备授权验证模型的文本调用。检测会产生少量模型用量。", 12, muted());
+
+    self.modelChecks = @[];
+    self.modelCheckTimeParser = [NSISO8601DateFormatter new];
+    self.modelCheckTimeFormat = [NSDateFormatter new];
+    self.modelCheckTimeFormat.locale = [[NSLocale alloc] initWithLocaleIdentifier:@"en_US_POSIX"];
+    self.modelCheckTimeFormat.dateFormat = @"MM-dd HH:mm:ss";
+    self.modelCheckTable = [NSTableView new];
+    self.modelCheckTable.dataSource = self;
+    self.modelCheckTable.delegate = self;
+    self.modelCheckTable.accessibilityIdentifier = @"keydock.model-check-table";
+    self.modelCheckTable.accessibilityLabel = @"当前服务器模型检测结果";
+    self.modelCheckTable.usesAlternatingRowBackgroundColors = YES;
+    self.modelCheckTable.allowsColumnReordering = NO;
+    self.modelCheckTable.columnAutoresizingStyle = NSTableViewFirstColumnOnlyAutoresizingStyle;
+    NSArray<NSString *> *keys = @[@"model", @"status", @"time"];
+    NSArray<NSString *> *titles = @[@"模型", @"状态", @"检测时间"];
+    NSArray<NSNumber *> *widths = @[@230, @88, @116];
+    for (NSUInteger index = 0; index < keys.count; index++) {
+        NSTableColumn *column = [[NSTableColumn alloc] initWithIdentifier:keys[index]];
+        column.title = titles[index];
+        column.width = widths[index].doubleValue;
+        column.minWidth = index == 0 ? 100 : column.width;
+        column.resizingMask = index == 0 ? NSTableColumnAutoresizingMask : NSTableColumnNoResizing;
+        [self.modelCheckTable addTableColumn:column];
+    }
+
+    NSScrollView *list = [NSScrollView new];
+    list.borderType = NSBezelBorder;
+    list.hasVerticalScroller = YES;
+    list.autohidesScrollers = YES;
+    list.documentView = self.modelCheckTable;
+    [list.heightAnchor constraintGreaterThanOrEqualToConstant:170].active = YES;
+    self.modelCheckCatalogNotice = wrappedLabel(@"", 12, muted());
+    self.modelCheckDetail = wrappedLabel(@"", 12, muted());
+    self.modelCheckNotice = wrappedLabel(@"", 12, muted());
+    NSStackView *actions = stack(@[[NSView new], self.modelCheckCloseButton, self.modelCheckButton],
+                                 NSUserInterfaceLayoutOrientationHorizontal, 8);
+    NSGridView *panel = rows(@[heading(@"模型检测"), help, self.modelCheckCatalogNotice, list,
+                              self.modelCheckDetail, self.modelCheckNotice, actions], 9);
+    self.modelCheckWindow.contentView = surface(panel, NSColor.windowBackgroundColor, NSEdgeInsetsMake(20, 20, 17, 20));
+    showRow(self.modelCheckCatalogNotice, NO);
+    showRow(self.modelCheckDetail, NO);
+    showRow(self.modelCheckNotice, NO);
+    self.modelCheckWindow.autorecalculatesKeyViewLoop = NO;
+    self.modelCheckTable.nextKeyView = self.modelCheckCloseButton;
+    self.modelCheckCloseButton.nextKeyView = self.modelCheckButton;
+    self.modelCheckButton.nextKeyView = self.modelCheckTable;
+}
+
+- (void)openModelChecks:(id)sender {
+    if (!self.modelCheckOpenButton.enabled || self.window.attachedSheet) return;
+    [self.window beginSheet:self.modelCheckWindow completionHandler:^(__unused NSModalResponse response) {
+        [self.window makeFirstResponder:self.modelCheckOpenButton];
+    }];
+    NSView *initialFocus = self.modelChecks.count > 0 ? self.modelCheckTable : self.modelCheckCloseButton;
+    [self.modelCheckWindow makeFirstResponder:initialFocus];
+}
+
+- (void)closeModelChecks:(id)sender {
+    if (self.window.attachedSheet != self.modelCheckWindow) return;
+    [self stopModelChecks];
+    [self.window endSheet:self.modelCheckWindow];
+}
+
+- (NSInteger)numberOfRowsInTableView:(NSTableView *)tableView {
+    return self.modelChecks.count;
+}
+
+- (id)tableView:(NSTableView *)tableView objectValueForTableColumn:(NSTableColumn *)column row:(NSInteger)row {
+    NSDictionary *check = self.modelChecks[row];
+    if ([column.identifier isEqualToString:@"model"]) return check[@"Model"];
+    if ([column.identifier isEqualToString:@"time"]) {
+        NSString *time = check[@"CheckedAt"];
+        NSDate *date = time.length && ![time hasPrefix:@"0001"] ? [self.modelCheckTimeParser dateFromString:time] : nil;
+        return date ? [self.modelCheckTimeFormat stringFromDate:date] : @"";
+    }
+    NSString *status = check[@"Status"];
+    if ([status isEqualToString:@"running"]) return @"检测中";
+    if ([status isEqualToString:@"ok"]) return @"可调用";
+    if ([status isEqualToString:@"limited"]) return @"调用受限";
+    if ([status isEqualToString:@"failed"]) return @"暂不可用";
+    return @"待验证";
+}
+
+- (void)tableViewSelectionDidChange:(NSNotification *)notification {
+    [self renderModelCheckDetail];
+}
+
+- (void)renderModelCheckDetail {
+    NSInteger row = self.modelCheckTable.selectedRow;
+    NSString *detail = row >= 0 && (NSUInteger)row < self.modelChecks.count ? self.modelChecks[row][@"Message"] : @"";
+    setText(self.modelCheckDetail, detail ?: @"");
+    showRow(self.modelCheckDetail, detail.length > 0);
+}
+
+- (void)renderModelCheckButton {
+    self.modelCheckButton.title = self.modelChecksRunning ? @"停止检测" : @"检测全部";
+    self.modelCheckButton.enabled = self.modelChecksRunning ? !self.modelChecksStopping && !self.quitting :
+        self.paired && !self.busy && !self.quitting && self.modelRefreshes == 0 && self.modelChecks.count > 0;
+}
+
+- (void)stopModelChecks {
+    if (!self.modelChecksRunning || self.modelChecksStopping) return;
+    self.modelChecksStopping = YES;
+    [self showNotice:@"正在停止检测…" failure:NO inField:self.modelCheckNotice];
+    kdMacCancelModelChecks();
+    [self renderModelCheckButton];
+}
+
+- (void)toggleModelChecks:(id)sender {
+    if (!self.modelCheckButton.enabled) return;
+    if (self.modelChecksRunning) {
+        [self stopModelChecks];
+        return;
+    }
+    self.modelChecksRunning = YES;
+    self.busy = YES;
+    [self showNotice:@"正在逐个检测模型的文本调用…" failure:NO inField:self.modelCheckNotice];
+    kdMacCheckModels();
+    [self updateButtons];
+}
+
+- (void)updateModelChecks:(NSArray<NSDictionary *> *)checks {
+    if (![self.modelChecks isEqualToArray:checks]) {
+        NSInteger row = self.modelCheckTable.selectedRow;
+        NSString *selected = row >= 0 && (NSUInteger)row < self.modelChecks.count ? self.modelChecks[row][@"Model"] : nil;
+        self.modelChecks = checks;
+        [self.modelCheckTable reloadData];
+        NSUInteger index = [[checks valueForKey:@"Model"] indexOfObject:selected ?: @""];
+        if (index != NSNotFound) {
+            [self.modelCheckTable selectRowIndexes:[NSIndexSet indexSetWithIndex:index] byExtendingSelection:NO];
+        } else {
+            [self.modelCheckTable deselectAll:nil];
+        }
+        [self renderModelCheckDetail];
+    }
+    [self renderModels];
 }
 
 - (void)reveal {
@@ -525,6 +714,10 @@ static NSGridView *checkGrid(NSArray<NSArray<NSView *> *> *checks, NSUInteger st
 }
 
 - (BOOL)windowShouldClose:(NSWindow *)sender {
+    if (sender == self.modelCheckWindow || self.window.attachedSheet == self.modelCheckWindow) {
+        [self closeModelChecks:sender];
+        return NO;
+    }
     [self.window makeFirstResponder:nil];
     self.deviceKey.stringValue = @"";
     [sender orderOut:nil];
@@ -544,25 +737,89 @@ static NSGridView *checkGrid(NSArray<NSArray<NSView *> *> *checks, NSUInteger st
 - (void)updateButtons {
     BOOL idle = !self.busy && !self.quitting;
     self.connectButton.enabled = idle;
-    self.softwareButton.enabled = idle;
-    self.updateButton.enabled = idle;
     self.accessCheckButton.enabled = idle && self.paired;
-    self.codexFolderButton.enabled = idle;
     self.networkCheckButton.enabled = !self.networkChecking && !self.quitting;
     self.server.enabled = idle;
     self.deviceKey.enabled = idle;
+    self.softwareItem.enabled = idle;
+    self.updateItem.enabled = idle;
+    self.codexFolderItem.enabled = idle;
+    self.exportItem.enabled = idle;
     self.restoreItem.enabled = idle && self.restorable;
-    self.exportButton.enabled = idle;
     [self renderModels];
     [self renderProxy];
+}
+
+- (void)updateKeyViewLoop {
+    // AppKit relinks the key views when a grid row shows its controls again.
+    [self.window.contentView layoutSubtreeIfNeeded];
+    NSMutableArray<NSView *> *controls = [NSMutableArray arrayWithArray:@[
+        self.server, self.deviceKey, self.connectButton, self.proxyModePicker, self.proxyButton
+    ]];
+    if (!gridRow(self.modelCard).hidden) {
+        [controls addObject:self.modelDisclosure];
+        if (!gridRow(self.modelContent).hidden) {
+            [controls addObjectsFromArray:@[self.modelPicker, self.refreshModelsButton, self.saveModelButton, self.modelCheckOpenButton]];
+        }
+    }
+    [controls addObject:self.checkDisclosure];
+    if (!gridRow(self.checkContent).hidden) {
+        [controls addObjectsFromArray:@[self.accessCheckButton, self.networkCheckButton]];
+    }
+    [controls addObject:self.moreActions];
+    for (NSUInteger index = 0; index < controls.count; index++) {
+        controls[index].nextKeyView = controls[(index + 1) % controls.count];
+    }
+}
+
+- (void)toggleModel:(id)sender {
+    BOOL expanded = gridRow(self.modelContent).hidden;
+    showRow(self.modelContent, expanded);
+    self.modelDisclosure.title = expanded ? @"收起模型" : @"查看模型";
+    [self updateKeyViewLoop];
+}
+
+- (void)toggleChecks:(id)sender {
+    BOOL expanded = gridRow(self.checkContent).hidden;
+    showRow(self.checkContent, expanded);
+    self.checkDisclosure.title = expanded ? @"收起详情" : @"查看详情";
+    [self updateKeyViewLoop];
+}
+
+- (void)renderCheckSummary {
+    NSArray<NSString *> *outcomes = self.checkOutcomes.allValues;
+    BOOL needsAttention = [outcomes containsObject:@"failed"] || [outcomes containsObject:@"warning"];
+    NSString *text;
+    NSColor *color = muted();
+    if ([outcomes containsObject:@"running"]) {
+        text = @"检查中…";
+        color = accent();
+    } else if (needsAttention) {
+        text = @"有项目需处理";
+        color = danger();
+    } else if (outcomes.count == 0) {
+        text = @"尚未检查";
+    } else if (outcomes.count < self.checkStatus.count) {
+        text = @"部分项目待检查";
+    } else {
+        text = @"检查完成";
+        color = success();
+    }
+    setText(self.checkSummary, text);
+    self.checkSummary.textColor = color;
 }
 
 - (void)updateModels:(NSArray<NSString *> *)options active:(NSString *)active assigned:(NSString *)assigned
                 error:(NSString *)error enrollment:(unsigned long long)enrollment {
     BOOL enrollmentChanged = self.modelEnrollment != enrollment;
+    BOOL modelDetailsCollapsed = NO;
     if (enrollmentChanged) {
         self.modelEnrollment = enrollment;
         self.pendingModel = nil;
+        [self stopModelChecks];
+        [self showNotice:@"" failure:NO inField:self.modelCheckNotice];
+        modelDetailsCollapsed = showRow(self.modelContent, NO);
+        self.modelDisclosure.title = @"查看模型";
         [self showNotice:@"" failure:NO inField:self.modelNotice];
     }
     BOOL activeChanged = ![self.activeModel isEqualToString:active];
@@ -592,6 +849,7 @@ static NSGridView *checkGrid(NSArray<NSArray<NSView *> *> *checks, NSUInteger st
         if (selectedIndex >= 0) [self.modelPicker selectItemAtIndex:selectedIndex];
     }
     [self renderModels];
+    if (modelDetailsCollapsed) [self updateKeyViewLoop];
 }
 
 - (void)renderModels {
@@ -600,21 +858,24 @@ static NSGridView *checkGrid(NSArray<NSArray<NSView *> *> *checks, NSUInteger st
     self.modelPicker.enabled = idle && (self.modelOptions.count > 0 || self.pendingModel.length > 0);
     self.refreshModelsButton.enabled = idle && self.modelRefreshes == 0;
     self.saveModelButton.enabled = self.modelPicker.enabled && selection.length > 0;
+    self.modelCheckOpenButton.enabled = self.paired && !self.quitting && (!self.busy || self.modelChecksRunning);
     self.modelPicker.toolTip = selection;
     NSString *listing = @"";
     if (self.modelRefreshes > 0) {
         listing = @"正在刷新网关模型列表…";
     } else if (self.modelOptionsError.length) {
         listing = self.modelOptionsError;
-    } else if (self.modelOptions.count == 0) {
-        listing = @"网关未返回可选模型，可刷新列表重试。";
+    } else if (self.modelChecks.count == 0) {
+        listing = @"网关未返回模型清单，可刷新列表重试。";
     }
-    NSString *current = self.activeModel.length ? [@"本机已配置：" stringByAppendingString:self.activeModel] : @"本机默认模型待核对";
-    NSString *detail = listing.length ? [NSString stringWithFormat:@"%@   ·   %@", current, listing] : current;
-    setText(self.modelDetails, detail);
-    showRow(self.modelControls, self.paired);
-    showRow(self.modelDetails, self.paired);
+    setText(self.modelSummary, self.activeModel.length ? self.activeModel : @"待核对");
+    setText(self.modelDetails, listing);
+    [self showNotice:listing failure:self.modelOptionsError.length > 0 && self.modelRefreshes == 0 inField:self.modelCheckCatalogNotice];
+    BOOL cardVisibilityChanged = showRow(self.modelCard, self.paired);
+    showRow(self.modelDetails, listing.length > 0);
     showRow(self.modelNotice, self.paired && self.modelNotice.stringValue.length > 0);
+    if (cardVisibilityChanged) [self updateKeyViewLoop];
+    [self renderModelCheckButton];
 }
 
 - (void)modelChanged:(id)sender {
@@ -721,7 +982,9 @@ static NSGridView *checkGrid(NSArray<NSArray<NSView *> *> *checks, NSUInteger st
         status.textColor = muted();
         self.checkDetails[row].textColor = muted();
         setText(self.checkDetails[row], descriptions[row]);
+        [self.checkOutcomes removeObjectForKey:@(row)];
     }
+    [self renderCheckSummary];
 }
 
 - (void)resetAccessChecks {
@@ -773,13 +1036,13 @@ static NSGridView *checkGrid(NSArray<NSArray<NSView *> *> *checks, NSUInteger st
 - (void)openCodexConfigFolder:(id)sender {
     char *value = kdMacCodexConfigFolder();
     if (!value) {
-        [self showNotice:@"无法访问 Codex 配置文件夹。" failure:YES inField:self.codexFolderNotice];
+        [self showNotice:@"无法访问 Codex 配置文件夹。" failure:YES inField:self.toolsNotice];
         return;
     }
     NSURL *folder = [NSURL fileURLWithPath:str(value) isDirectory:YES];
     free(value);
     BOOL opened = [NSWorkspace.sharedWorkspace openURL:folder];
-    [self showNotice:opened ? @"" : @"无法打开 Codex 配置文件夹。" failure:!opened inField:self.codexFolderNotice];
+    [self showNotice:opened ? @"" : @"无法打开 Codex 配置文件夹。" failure:!opened inField:self.toolsNotice];
 }
 
 - (void)recheckNetwork:(id)sender {
@@ -861,13 +1124,13 @@ void kdReopenWindow(void) {
     }
 }
 
-void kdSetState(const char *server, const char *device, const char *activeModel,
+void kdSetState(const char *server, const char *device, const char *account, const char *activeModel,
                 const char *assignedModel, const char *modelOptions, const char *modelOptionsError,
                 unsigned long long modelEnrollment, int paired, int restorable, int subscription, int proxyMode,
                 const char *updatedAt, int refreshFailed) {
     @autoreleasepool {
         NSString *initialServer = server ? str(server) : nil;
-        NSString *deviceName = str(device), *updated = str(updatedAt);
+        NSString *deviceName = str(device), *accountName = str(account), *updated = str(updatedAt);
         NSString *active = str(activeModel), *assigned = str(assignedModel), *listError = str(modelOptionsError);
         NSData *optionsData = [str(modelOptions) dataUsingEncoding:NSUTF8StringEncoding];
         id decodedOptions = [NSJSONSerialization JSONObjectWithData:optionsData options:0 error:NULL];
@@ -882,11 +1145,14 @@ void kdSetState(const char *server, const char *device, const char *activeModel,
             ui.deviceKey.placeholderString = paired ? @"同一服务器可留空" : @"输入设备密钥";
             setText(ui.pairingStatus, paired ? @"已保存设备授权" : @"等待设备接入");
             ui.pairingStatus.textColor = paired ? success() : muted();
-            if (deviceName.length) {
-                setText(ui.device, [@"设备 " stringByAppendingString:deviceName]);
-            } else {
-                setText(ui.device, @"请输入管理员提供的服务器地址和设备密钥。");
+            NSString *identity = @"";
+            if (paired && deviceName.length) {
+                identity = accountName.length ? [NSString stringWithFormat:@"账号 %@ · 设备 %@", accountName, deviceName] :
+                                                [@"设备 " stringByAppendingString:deviceName];
             }
+            setText(ui.identity, identity);
+            ui.identity.hidden = identity.length == 0;
+            showRow(ui.connectionGuidance, !paired);
             ui.restorable = restorable;
             ui.subscription = subscription;
             [ui updateModels:options active:active assigned:assigned error:listError enrollment:modelEnrollment];
@@ -908,11 +1174,44 @@ void kdChangeModelRefreshes(int change) {
     });
 }
 
+void kdSetModelChecks(const char *checks, int running) {
+    @autoreleasepool {
+        NSData *data = [str(checks) dataUsingEncoding:NSUTF8StringEncoding];
+        id decoded = [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL];
+        NSArray<NSDictionary *> *rows = [decoded isKindOfClass:NSArray.class] ? decoded : @[];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (ui.quitting) return;
+            if (running) ui.modelChecksRunning = YES;
+            [ui updateModelChecks:rows];
+        });
+    }
+}
+
+void kdFinishModelChecks(const char *message, int failed) {
+    @autoreleasepool {
+        NSString *notice = str(message);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (ui.quitting) return;
+            ui.busy = NO;
+            ui.modelChecksRunning = NO;
+            ui.modelChecksStopping = NO;
+            [ui updateButtons];
+            [ui showNotice:notice failure:failed inField:ui.modelCheckNotice];
+        });
+    }
+}
+
 void kdSetCheck(int row, const char *status, const char *message, const char *hint) {
     @autoreleasepool {
         NSString *outcome = str(status), *detail = str(message), *tip = str(hint);
         dispatch_async(dispatch_get_main_queue(), ^{
             if (ui.quitting || row < 0 || (NSUInteger)row >= ui.checkStatus.count) return;
+            if ([outcome isEqualToString:@"pending"]) {
+                [ui.checkOutcomes removeObjectForKey:@(row)];
+            } else {
+                ui.checkOutcomes[@(row)] = outcome;
+            }
+            [ui renderCheckSummary];
             NSTextField *field = ui.checkStatus[row];
             NSString *passed = @"完成", *failed = @"失败", *skipped = @"跳过";
             if (row == KD_CHECK_GOOGLE) {
@@ -1050,6 +1349,11 @@ void kdFinishTermination(const char *failure) {
             ui.quitting = NO;
             ui.busy = NO;
             ui.restoring = NO;
+            if (ui.modelChecksRunning) {
+                ui.modelChecksRunning = NO;
+                ui.modelChecksStopping = NO;
+                [ui showNotice:@"已停止检测。" failure:NO inField:ui.modelCheckNotice];
+            }
             [ui updateButtons];
             [ui showNotice:@"" failure:NO inField:ui.operationNotice];
             ui.operationNotice = nil;

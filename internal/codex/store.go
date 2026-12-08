@@ -48,6 +48,9 @@ func readSnapshot(path string) (snapshot, error) {
 		return snapshot{}, errors.New("配置路径必须是普通文件")
 	}
 	raw, err := os.ReadFile(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return snapshot{}, nil
+	}
 	return snapshot{true, raw, info.Mode().Perm()}, err
 }
 
@@ -72,8 +75,8 @@ type pending struct {
 	Baseline *snapshot
 }
 
-// Encrypted together so the original config and both keys are never persisted
-// in plaintext. Pending lets the next process resolve a crash between the two renames.
+// The restore baseline and device keys in state are encrypted together.
+// Pending lets the next process resolve a crash between the two renames.
 type state struct {
 	Version  int
 	Home     string
@@ -301,87 +304,130 @@ func (store storage) writeModel(home, dir, base, model, key string, explicit boo
 		if explicit && !s.matchesProfile(base, key, exe) {
 			return profileMismatch
 		}
-		cfg, err := readSnapshot(filepath.Join(home, "config.toml"))
-		if err != nil {
-			return err
-		}
-		if s == nil {
-			s = &state{Version: 1, Home: home, Original: cfg}
-		}
 		rev := revision{MCPConfigVersion: currentMCPConfigVersion, BaseURL: base, Model: model, Key: key, Command: exe, PreferredModel: explicit}
-		var (
-			baseline             snapshot
-			data                 []byte
-			previousRegistration map[string]any
-			needsRecovery        = pendingConflict
-		)
-		if !needsRecovery {
-			baseline, err = s.unconfigured(cfg)
-			if err != nil {
-				needsRecovery = true
-			}
-		}
-		if !needsRecovery && !explicit && s.Active != nil && strings.TrimRight(s.Active.BaseURL, "/") == strings.TrimRight(base, "/") {
-			live, parseErr := parseSettings(cfg.Data)
-			if parseErr != nil {
-				needsRecovery = true
-			} else {
-				liveModel, _ := live["model"].(string)
-				if validValue(liveModel) && (liveModel != s.Active.Model || s.Active.PreferredModel) {
-					rev.Model, rev.PreferredModel = liveModel, true
-				}
-				// Options such as approvals and headers belong to this registration.
-				if s.Active.Command == exe {
-					previousRegistration = live
-				}
-			}
-		}
-		if !needsRecovery {
-			// A reconnect to the same registration can preserve the full TOML
-			// text, including user comments, inline tables and per-tool options.
-			sameRegistration := s.Active != nil && s.Active.MCP && s.Active.MCPConfigVersion == currentMCPConfigVersion && s.Active.BaseURL == base && s.Active.Command == exe
-			if explicit || sameRegistration {
-				rev.MCP = s.Active.MCP
-				rev.MCPConfigVersion = s.Active.MCPConfigVersion
-				rev.ImageInstructions = s.Active.ImageInstructions
-				data, err = renderModel(cfg.Data, rev.Model)
-			} else {
-				data, err = rev.render(baseline.Data, previousRegistration)
-			}
-			if err != nil {
-				needsRecovery = true
-			}
-		}
-		var backup *snapshot
-		if needsRecovery {
-			if cfg.Present {
-				copyCfg := cfg
-				backup = &copyCfg
-			}
-			baseline, data, err = rev.recover(s, cfg)
-			if err != nil {
-				return err
-			}
-		}
-		mode := cfg.Mode
-		if !cfg.Present {
-			mode = 0600
-		}
-		next := snapshot{true, data, mode}
-		rev.Digest = next.digest()
-		if !needsRecovery && s.Active != nil && cfg.digest() == rev.Digest {
-			s.Active = &rev
-			s.Original = baseline
-			return store.save(dir, s)
-		}
-		if err := os.MkdirAll(home, 0700); err != nil {
+		err = store.applyModel(home, dir, s, rev, pendingConflict, rebaseConfig)
+		if err != configChanged {
 			return err
 		}
-		return store.transition(dir, s, pending{Target: rev, Before: cfg.digest(), Baseline: &baseline}, next, backup)
+		// Rebase once to keep the editor's changes in the live file as well
+		// as in history. If it keeps writing, back up the latest file and
+		// finish the same save without requiring another click.
+		return store.applyModel(home, dir, s, rev, pendingConflict, overwriteConfig)
 	})
 }
 
-func (store storage) transition(dir string, s *state, operation pending, next snapshot, backup *snapshot) error {
+type configWritePolicy int
+
+const (
+	guardConfig configWritePolicy = iota
+	rebaseConfig
+	overwriteConfig
+)
+
+var configChanged = errors.New("Codex configuration changed during preparation")
+
+func (store storage) applyModel(home, dir string, s *state, rev revision, pendingConflict bool, policy configWritePolicy) error {
+	cfg, err := readSnapshot(filepath.Join(home, "config.toml"))
+	if err != nil {
+		return err
+	}
+	if s == nil {
+		s = &state{Version: 1, Home: home, Original: cfg}
+	}
+	baseline, data, err := rev.renderForConfig(s, cfg, pendingConflict)
+	if err != nil {
+		return err
+	}
+	next := snapshot{Present: true, Data: data}
+	rev.Digest = next.digest()
+	return store.transition(dir, s, pending{Target: rev, Before: cfg.digest(), Baseline: &baseline}, next, policy)
+}
+
+func (rev *revision) renderForConfig(s *state, cfg snapshot, pendingConflict bool) (snapshot, []byte, error) {
+	if pendingConflict {
+		return rev.recover(s, cfg)
+	}
+	baseline, err := s.unconfigured(cfg)
+	if err != nil {
+		return rev.recover(s, cfg)
+	}
+	var previousRegistration map[string]any
+	if !rev.PreferredModel && s.Active != nil && strings.TrimRight(s.Active.BaseURL, "/") == strings.TrimRight(rev.BaseURL, "/") {
+		live, err := parseSettings(cfg.Data)
+		if err != nil {
+			return rev.recover(s, cfg)
+		}
+		liveModel, _ := live["model"].(string)
+		if validValue(liveModel) && (liveModel != s.Active.Model || s.Active.PreferredModel) {
+			rev.Model, rev.PreferredModel = liveModel, true
+		}
+		// Options such as approvals and headers belong to this registration.
+		if s.Active.Command == rev.Command {
+			previousRegistration = live
+		}
+	}
+	// A reconnect to the same registration can preserve the full TOML text,
+	// including user comments, inline tables and per-tool options.
+	sameRegistration := s.Active != nil && s.Active.MCP && s.Active.MCPConfigVersion == currentMCPConfigVersion && s.Active.BaseURL == rev.BaseURL && s.Active.Command == rev.Command
+	var data []byte
+	if sameRegistration {
+		rev.MCP = s.Active.MCP
+		rev.ImageInstructions = s.Active.ImageInstructions
+		data, err = renderModel(cfg.Data, rev.Model)
+	} else {
+		data, err = rev.render(baseline.Data, previousRegistration)
+	}
+	if err != nil {
+		return rev.recover(s, cfg)
+	}
+	return baseline, data, nil
+}
+
+func (store storage) cancelTransition(dir string, s *state, reason error) error {
+	s.Pending = nil
+	if s.Active == nil {
+		s = nil
+	}
+	if err := store.save(dir, s); err != nil {
+		return errors.Join(reason, err)
+	}
+	return reason
+}
+
+func (store storage) backupBeforeReplace(path string, operation pending, policy configWritePolicy) error {
+	current, err := readSnapshot(path)
+	if err != nil {
+		return err
+	}
+	before := current.digest()
+	if policy == rebaseConfig && before != operation.Before {
+		return configChanged
+	}
+	if before == operation.Target.Digest {
+		return nil
+	}
+	home := filepath.Dir(path)
+	if _, err := store.writeBackup(home, current); err != nil {
+		return err
+	}
+	// The backup itself can take long enough for another editor to save.
+	latest, err := readSnapshot(path)
+	if err != nil {
+		return err
+	}
+	if latest.digest() == before {
+		return nil
+	}
+	if policy == rebaseConfig {
+		return configChanged
+	}
+	if latest.digest() != operation.Target.Digest {
+		_, err = store.writeBackup(home, latest)
+	}
+	return err
+}
+
+func (store storage) transition(dir string, s *state, operation pending, next snapshot, policy configWritePolicy) error {
 	s.Pending = &operation
 	if err := store.save(dir, s); err != nil {
 		return err
@@ -389,34 +435,42 @@ func (store storage) transition(dir string, s *state, operation pending, next sn
 	path := filepath.Join(s.Home, "config.toml")
 	cur, err := readSnapshot(path)
 	if err != nil {
-		return err
+		return store.cancelTransition(dir, s, err)
 	}
 	if cur.digest() != operation.Before {
-		// No config write was attempted. Discard this prepared operation so a
-		// subsequent retry can merge a concurrent editor's newer changes.
-		s.Pending = nil
-		previous := s
-		if s.Active == nil {
-			previous = nil
+		switch policy {
+		case rebaseConfig:
+			return store.cancelTransition(dir, s, configChanged)
+		case guardConfig:
+			return store.cancelTransition(dir, s, conflict)
 		}
-		return errors.Join(conflict, store.save(dir, previous))
 	}
-	if backup != nil && backup.Present {
-		if _, err := store.writeBackup(s.Home, *backup); err != nil {
-			s.Pending = nil
-			previous := s
-			if s.Active == nil {
-				previous = nil
+	if policy != guardConfig {
+		next.Mode = 0600
+		if cur.Present {
+			next.Mode = cur.Mode
+		}
+	}
+	if next.Present && (cur.digest() != operation.Target.Digest || cur.Mode != next.Mode) {
+		var beforeReplace func() error
+		var backupErr error
+		if policy != guardConfig {
+			beforeReplace = func() error {
+				backupErr = store.backupBeforeReplace(path, operation, policy)
+				return backupErr
 			}
-			return errors.Join(err, store.save(dir, previous))
 		}
-	}
-	if next.Present {
-		err = writeAtomic(path, next.Data, next.Mode)
-	} else if cur.Present {
+		err = atomicfile.WriteBeforeReplace(path, next.Data, next.Mode, beforeReplace)
+		if backupErr != nil {
+			return store.cancelTransition(dir, s, backupErr)
+		}
+	} else if !next.Present && cur.Present {
 		err = os.Remove(path)
 	}
 	if err != nil {
+		if live, readErr := readSnapshot(path); readErr == nil && live.digest() != operation.Target.Digest {
+			return store.cancelTransition(dir, s, err)
+		}
 		return err
 	} // Prepared record remains recoverable on retry.
 	if operation.Restore {
@@ -449,7 +503,7 @@ func (store storage) restore(home, dir string) error {
 		if err != nil {
 			return err
 		}
-		return store.transition(dir, s, pending{Target: revision{Digest: baseline.digest()}, Restore: true, Before: cfg.digest()}, baseline, nil)
+		return store.transition(dir, s, pending{Target: revision{Digest: baseline.digest()}, Restore: true, Before: cfg.digest()}, baseline, guardConfig)
 	})
 }
 
