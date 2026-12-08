@@ -11,13 +11,14 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/pelletier/go-toml/v2"
 
 	"github.com/yungor-ai/yungor-keydock-connect/internal/atomicfile"
 )
 
-var conflict = errors.New("Codex 配置已被其他程序或用户修改，已保留当前配置及备份")
+var conflict = errors.New("Codex 配置已被其他程序或用户修改，请点击「连接并测试」重新同步（将自动备份当前配置）")
 var profileMismatch = errors.New("本机 Codex 配置与当前设备不一致，请点击「连接并测试」同步")
 var invalidModel = errors.New("本机 Codex 未配置有效的模型")
 
@@ -95,6 +96,7 @@ func (s *state) matchesProfile(base, key, executable string) bool {
 type storage struct {
 	seal, open func([]byte) ([]byte, error)
 	executable func() (string, error)
+	now        func() time.Time
 }
 
 func system(stateDir string) storage {
@@ -102,6 +104,7 @@ func system(stateDir string) storage {
 		seal:       func(data []byte) ([]byte, error) { return ProtectForState(stateDir, data) },
 		open:       func(data []byte) ([]byte, error) { return UnprotectForState(stateDir, data) },
 		executable: resolvedExecutable,
+		now:        time.Now,
 	}
 }
 
@@ -125,6 +128,44 @@ func canonicalPath(path string) string {
 }
 
 const stateName = "codex-state.bin"
+const backupPrefix = "config.toml.keydock-backup-"
+
+func (store storage) writeBackup(home string, cfg snapshot) (string, error) {
+	if !cfg.Present {
+		return "", nil
+	}
+	if err := os.MkdirAll(home, 0700); err != nil {
+		return "", err
+	}
+	now := time.Now
+	if store.now != nil {
+		now = store.now
+	}
+	stamp := now().Format("20060102-150405")
+	for i := 0; i < 1000; i++ {
+		name := backupPrefix + stamp
+		if i > 0 {
+			name = fmt.Sprintf("%s%s-%d", backupPrefix, stamp, i)
+		}
+		path := filepath.Join(home, name)
+		f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+		if errors.Is(err, fs.ErrExist) {
+			continue
+		}
+		if err != nil {
+			return "", fmt.Errorf("无法备份现有 Codex 配置: %w", err)
+		}
+		_, writeErr := f.Write(cfg.Data)
+		syncErr := f.Sync()
+		closeErr := f.Close()
+		if err := errors.Join(writeErr, syncErr, closeErr); err != nil {
+			_ = os.Remove(path)
+			return "", fmt.Errorf("无法备份现有 Codex 配置: %w", err)
+		}
+		return path, nil
+	}
+	return "", errors.New("无法生成唯一的 Codex 配置备份文件名")
+}
 
 func (store storage) save(dir string, s *state) error {
 	path := filepath.Join(dir, stateName)
@@ -147,32 +188,37 @@ func (store storage) save(dir string, s *state) error {
 }
 
 func (store storage) load(dir, home string) (*state, error) {
+	s, _, err := store.loadState(dir, home, false)
+	return s, err
+}
+
+func (store storage) loadState(dir, home string, allowConflict bool) (*state, bool, error) {
 	f, err := readSnapshot(filepath.Join(dir, stateName))
 	if err != nil || !f.Present {
-		return nil, err
+		return nil, false, err
 	}
 	raw, err := store.open(f.Data)
 	if err != nil {
-		return nil, fmt.Errorf("无法解密 Codex 状态: %w", err)
+		return nil, false, fmt.Errorf("无法解密 Codex 状态: %w", err)
 	}
 	var s state
 	if err = json.Unmarshal(raw, &s); err != nil || s.Version != 1 || !filepath.IsAbs(s.Home) {
-		return nil, errors.New("Codex 备份格式无效")
+		return nil, false, errors.New("Codex 备份格式无效")
 	}
 	if home != "" && s.Home != home {
-		return nil, errors.New("此备份属于另一个 Codex 配置目录")
+		return nil, false, errors.New("此备份属于另一个 Codex 配置目录")
 	}
 	if s.Pending == nil {
-		return &s, nil
+		return &s, false, nil
 	}
 	cfg, err := readSnapshot(filepath.Join(s.Home, "config.toml"))
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	switch cfg.digest() {
 	case s.Pending.Target.Digest:
 		if s.Pending.Restore {
-			return nil, store.save(dir, nil)
+			return nil, false, store.save(dir, nil)
 		}
 		s.Active = &s.Pending.Target
 		if s.Pending.Baseline != nil {
@@ -180,13 +226,17 @@ func (store storage) load(dir, home string) (*state, error) {
 		}
 	case s.Pending.Before:
 		if s.Active == nil {
-			return nil, store.save(dir, nil)
+			return nil, false, store.save(dir, nil)
 		}
 	default:
-		return nil, conflict
+		if !allowConflict {
+			return nil, false, conflict
+		}
+		s.Pending = nil
+		return &s, true, nil
 	}
 	s.Pending = nil
-	return &s, store.save(dir, &s)
+	return &s, false, store.save(dir, &s)
 }
 
 func underLock(dir string, do func() error) error {
@@ -244,7 +294,7 @@ func (store storage) writeModel(home, dir, base, model, key string, explicit boo
 		return err
 	}
 	return underLock(dir, func() error {
-		s, err := store.load(dir, home)
+		s, pendingConflict, err := store.loadState(dir, home, true)
 		if err != nil {
 			return err
 		}
@@ -258,40 +308,60 @@ func (store storage) writeModel(home, dir, base, model, key string, explicit boo
 		if s == nil {
 			s = &state{Version: 1, Home: home, Original: cfg}
 		}
-		baseline, err := s.unconfigured(cfg)
-		if err != nil {
-			return err
-		}
 		rev := revision{MCPConfigVersion: currentMCPConfigVersion, BaseURL: base, Model: model, Key: key, Command: exe, PreferredModel: explicit}
-		var previousRegistration map[string]any
-		if !explicit && s.Active != nil && strings.TrimRight(s.Active.BaseURL, "/") == strings.TrimRight(base, "/") {
-			live, err := parseSettings(cfg.Data)
+		var (
+			baseline             snapshot
+			data                 []byte
+			previousRegistration map[string]any
+			needsRecovery        = pendingConflict
+		)
+		if !needsRecovery {
+			baseline, err = s.unconfigured(cfg)
 			if err != nil {
-				return conflict
-			}
-			model, _ := live["model"].(string)
-			if validValue(model) && (model != s.Active.Model || s.Active.PreferredModel) {
-				rev.Model, rev.PreferredModel = model, true
-			}
-			// Options such as approvals and headers belong to this registration.
-			if s.Active.Command == exe {
-				previousRegistration = live
+				needsRecovery = true
 			}
 		}
-		// A reconnect to the same registration can preserve the full TOML
-		// text, including user comments, inline tables and per-tool options.
-		sameRegistration := s.Active != nil && s.Active.MCP && s.Active.MCPConfigVersion == currentMCPConfigVersion && s.Active.BaseURL == base && s.Active.Command == exe
-		var data []byte
-		if explicit || sameRegistration {
-			rev.MCP = s.Active.MCP
-			rev.MCPConfigVersion = s.Active.MCPConfigVersion
-			rev.ImageInstructions = s.Active.ImageInstructions
-			data, err = renderModel(cfg.Data, rev.Model)
-		} else {
-			data, err = rev.render(baseline.Data, previousRegistration)
+		if !needsRecovery && !explicit && s.Active != nil && strings.TrimRight(s.Active.BaseURL, "/") == strings.TrimRight(base, "/") {
+			live, parseErr := parseSettings(cfg.Data)
+			if parseErr != nil {
+				needsRecovery = true
+			} else {
+				liveModel, _ := live["model"].(string)
+				if validValue(liveModel) && (liveModel != s.Active.Model || s.Active.PreferredModel) {
+					rev.Model, rev.PreferredModel = liveModel, true
+				}
+				// Options such as approvals and headers belong to this registration.
+				if s.Active.Command == exe {
+					previousRegistration = live
+				}
+			}
 		}
-		if err != nil {
-			return err
+		if !needsRecovery {
+			// A reconnect to the same registration can preserve the full TOML
+			// text, including user comments, inline tables and per-tool options.
+			sameRegistration := s.Active != nil && s.Active.MCP && s.Active.MCPConfigVersion == currentMCPConfigVersion && s.Active.BaseURL == base && s.Active.Command == exe
+			if explicit || sameRegistration {
+				rev.MCP = s.Active.MCP
+				rev.MCPConfigVersion = s.Active.MCPConfigVersion
+				rev.ImageInstructions = s.Active.ImageInstructions
+				data, err = renderModel(cfg.Data, rev.Model)
+			} else {
+				data, err = rev.render(baseline.Data, previousRegistration)
+			}
+			if err != nil {
+				needsRecovery = true
+			}
+		}
+		var backup *snapshot
+		if needsRecovery {
+			if cfg.Present {
+				copyCfg := cfg
+				backup = &copyCfg
+			}
+			baseline, data, err = rev.recover(s, cfg)
+			if err != nil {
+				return err
+			}
 		}
 		mode := cfg.Mode
 		if !cfg.Present {
@@ -299,7 +369,7 @@ func (store storage) writeModel(home, dir, base, model, key string, explicit boo
 		}
 		next := snapshot{true, data, mode}
 		rev.Digest = next.digest()
-		if s.Active != nil && cfg.digest() == rev.Digest {
+		if !needsRecovery && s.Active != nil && cfg.digest() == rev.Digest {
 			s.Active = &rev
 			s.Original = baseline
 			return store.save(dir, s)
@@ -307,11 +377,11 @@ func (store storage) writeModel(home, dir, base, model, key string, explicit boo
 		if err := os.MkdirAll(home, 0700); err != nil {
 			return err
 		}
-		return store.transition(dir, s, pending{Target: rev, Before: cfg.digest(), Baseline: &baseline}, next)
+		return store.transition(dir, s, pending{Target: rev, Before: cfg.digest(), Baseline: &baseline}, next, backup)
 	})
 }
 
-func (store storage) transition(dir string, s *state, operation pending, next snapshot) error {
+func (store storage) transition(dir string, s *state, operation pending, next snapshot, backup *snapshot) error {
 	s.Pending = &operation
 	if err := store.save(dir, s); err != nil {
 		return err
@@ -330,6 +400,16 @@ func (store storage) transition(dir string, s *state, operation pending, next sn
 			previous = nil
 		}
 		return errors.Join(conflict, store.save(dir, previous))
+	}
+	if backup != nil && backup.Present {
+		if _, err := store.writeBackup(s.Home, *backup); err != nil {
+			s.Pending = nil
+			previous := s
+			if s.Active == nil {
+				previous = nil
+			}
+			return errors.Join(err, store.save(dir, previous))
+		}
 	}
 	if next.Present {
 		err = writeAtomic(path, next.Data, next.Mode)
@@ -369,7 +449,7 @@ func (store storage) restore(home, dir string) error {
 		if err != nil {
 			return err
 		}
-		return store.transition(dir, s, pending{Target: revision{Digest: baseline.digest()}, Restore: true, Before: cfg.digest()}, baseline)
+		return store.transition(dir, s, pending{Target: revision{Digest: baseline.digest()}, Restore: true, Before: cfg.digest()}, baseline, nil)
 	})
 }
 

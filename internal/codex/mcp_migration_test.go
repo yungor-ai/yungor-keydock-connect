@@ -63,11 +63,14 @@ func TestMCPConfigAndNeighborPreservation(t *testing.T) {
 		t.Fatal("existing MCP server or Windows sandbox setting lost")
 	}
 
-	// Tampering with the managed MCP server must be detected as a conflict.
+	// Tampering with the managed MCP server is detected by check/restore.
 	tampered := strings.Replace(raw, `args = ["--mcp"]`, `args = ["--other"]`, 1)
 	mustWrite(t, path, tampered)
-	if err := store.apply(home, dir, gateway, "gpt-6.2-sol", "secret-token"); !errors.Is(err, conflict) {
-		t.Fatalf("expected conflict on MCP edit, got %v", err)
+	if _, err := store.matchingModel(home, dir, gateway, "secret-token"); !errors.Is(err, conflict) {
+		t.Fatalf("expected conflict on MCP check, got %v", err)
+	}
+	if err := store.restore(home, dir); !errors.Is(err, conflict) {
+		t.Fatalf("expected conflict on MCP restore, got %v", err)
 	}
 	mustWrite(t, path, raw)
 
@@ -76,6 +79,35 @@ func TestMCPConfigAndNeighborPreservation(t *testing.T) {
 	}
 	if got := read(t, path); got != windowsDesktopConfig {
 		t.Fatalf("restore changed original config:\ngot:\n%s\nwant:\n%s", got, windowsDesktopConfig)
+	}
+
+	// Applying over a tampered MCP config backs it up and repairs it cleanly.
+	if err := store.apply(home, dir, gateway, "gpt-6.2-sol", "secret-token"); err != nil {
+		t.Fatal(err)
+	}
+	mustWrite(t, path, tampered)
+	if err := store.apply(home, dir, gateway, "gpt-6.2-sol", "secret-token"); err != nil {
+		t.Fatalf("expected apply to back up and repair MCP edit, got %v", err)
+	}
+	if backups := listBackups(t, home); len(backups) != 1 || read(t, backups[0]) != tampered {
+		t.Fatalf("expected backup of tampered MCP config, got %v", backups)
+	}
+	if !store.matches(home, dir, gateway, "gpt-6.2-sol", "secret-token") {
+		t.Fatal("repaired MCP config did not match expected profile")
+	}
+	if err := store.restore(home, dir); err != nil {
+		t.Fatal(err)
+	}
+	restoredDoc, err := parseSettings([]byte(read(t, path)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	origDoc, err := parseSettings([]byte(windowsDesktopConfig))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !sameTOMLValue(origDoc, restoredDoc) {
+		t.Fatalf("restored config after recovery differed semantically:\ngot:  %#v\nwant: %#v", restoredDoc, origDoc)
 	}
 }
 

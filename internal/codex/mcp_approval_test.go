@@ -74,12 +74,7 @@ func TestMCPPersistedApprovalsSurviveReconnectAndModelChanges(t *testing.T) {
 }
 
 func TestImageProfileOnlyChecksCredentialBinding(t *testing.T) {
-	store, home, stateDir := testStore(t), t.TempDir(), t.TempDir()
-	path := filepath.Join(home, "config.toml")
-	if err := store.apply(home, stateDir, gateway, "first", "fixture"); err != nil {
-		t.Fatal(err)
-	}
-	original := read(t, path)
+	store := testStore(t)
 	for _, tc := range []struct {
 		name, old, replacement string
 		imageAllowed           bool
@@ -91,9 +86,14 @@ func TestImageProfileOnlyChecksCredentialBinding(t *testing.T) {
 		{"only provider changed", "model_provider = \"keydock-connect\"", "model_provider = \"openai\"", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			cfg := strings.Replace(original, tc.old, tc.replacement, 1)
-			mustWrite(t, path, cfg)
-			base, key, err := store.imageProfile(home, stateDir)
+			subHome, subState := t.TempDir(), t.TempDir()
+			subPath := filepath.Join(subHome, "config.toml")
+			if err := store.apply(subHome, subState, gateway, "first", "fixture"); err != nil {
+				t.Fatal(err)
+			}
+			cfg := strings.Replace(read(t, subPath), tc.old, tc.replacement, 1)
+			mustWrite(t, subPath, cfg)
+			base, key, err := store.imageProfile(subHome, subState)
 			if tc.imageAllowed {
 				if err != nil || base != gateway || key != "fixture" {
 					t.Fatalf("unrelated edit affected image credentials: %v", err)
@@ -101,14 +101,23 @@ func TestImageProfileOnlyChecksCredentialBinding(t *testing.T) {
 			} else if !errors.Is(err, conflict) || base != "" || key != "" {
 				t.Fatalf("changed binding accepted: %v", err)
 			}
-			if err := store.apply(home, stateDir, gateway, "first", "fixture"); !errors.Is(err, conflict) {
-				t.Fatalf("expected conflict on reconnect: %v", err)
+			if _, err := store.matchingModel(subHome, subState, gateway, "fixture"); !errors.Is(err, conflict) {
+				t.Fatalf("expected conflict on read-only check: %v", err)
 			}
-			if err := store.restore(home, stateDir); !errors.Is(err, conflict) {
+			if err := store.restore(subHome, subState); !errors.Is(err, conflict) {
 				t.Fatalf("expected conflict on restore: %v", err)
 			}
-			if read(t, path) != cfg {
-				t.Fatal("conflicting config modified")
+			if read(t, subPath) != cfg {
+				t.Fatal("conflicting config modified by check or restore")
+			}
+			if err := store.apply(subHome, subState, gateway, "first", "fixture"); err != nil {
+				t.Fatalf("apply should back up and repair modified config: %v", err)
+			}
+			if backups := listBackups(t, subHome); len(backups) != 1 || read(t, backups[0]) != cfg {
+				t.Fatalf("expected exact backup of modified config, got %v", backups)
+			}
+			if !store.matches(subHome, subState, gateway, "first", "fixture") {
+				t.Fatal("repaired config does not match profile")
 			}
 		})
 	}

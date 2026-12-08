@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/pelletier/go-toml/v2"
 )
@@ -32,22 +33,32 @@ func testStore(t *testing.T) storage {
 	}
 	exe := filepath.Join(t.TempDir(), "KeyDock Connect.exe")
 	return storage{
-		func(data []byte) ([]byte, error) {
+		seal: func(data []byte) ([]byte, error) {
 			nonce := make([]byte, aead.NonceSize())
 			if _, err := rand.Read(nonce); err != nil {
 				return nil, err
 			}
 			return aead.Seal(nonce, nonce, data, nil), nil
 		},
-		func(data []byte) ([]byte, error) {
+		open: func(data []byte) ([]byte, error) {
 			if len(data) < aead.NonceSize() {
 				return nil, errors.New("invalid test ciphertext")
 			}
 			nonce := data[:aead.NonceSize()]
 			return aead.Open(nil, nonce, data[len(nonce):], nil)
 		},
-		func() (string, error) { return exe, nil },
+		executable: func() (string, error) { return exe, nil },
+		now:        func() time.Time { return time.Date(2026, 12, 8, 17, 48, 36, 0, time.UTC) },
 	}
+}
+
+func listBackups(t *testing.T, home string) []string {
+	t.Helper()
+	matches, err := filepath.Glob(filepath.Join(home, backupPrefix+"*"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return matches
 }
 
 func mustWrite(t *testing.T, path, contents string) {
@@ -141,23 +152,33 @@ func TestNewInstallAndExternalEdit(t *testing.T) {
 	managed := read(t, path)
 	overlap := strings.Replace(managed, gateway, "https://different.example.test/v1", 1) + "\n# user change\n"
 	mustWrite(t, path, overlap)
-	for _, err := range []error{store.apply(home, dir, gateway, "other", "other-key"), store.restore(home, dir)} {
-		if !errors.Is(err, conflict) {
-			t.Fatal("expected edit protection", err)
-		}
+	if err := store.restore(home, dir); !errors.Is(err, conflict) {
+		t.Fatal("expected restore edit protection", err)
 	}
 	if got := read(t, path); !strings.HasSuffix(got, "# user change\n") {
-		t.Fatal("external change overwritten")
+		t.Fatal("restore overwrote external change")
 	}
 	if key, err := store.credential(dir); err != nil || key != "sample-key" {
 		t.Fatal("unrelated edit broke credential helper")
 	}
-	mustWrite(t, path, managed)
+	if err := store.apply(home, dir, gateway, "other", "other-key"); err != nil {
+		t.Fatalf("apply should back up and repair modified config: %v", err)
+	}
+	backups := listBackups(t, home)
+	if len(backups) != 1 || read(t, backups[0]) != overlap {
+		t.Fatalf("expected exact backup of modified config, got %v", backups)
+	}
+	if !store.matches(home, dir, gateway, "other", "other-key") {
+		t.Fatal("repaired config does not match target profile")
+	}
+	if got := read(t, path); !strings.Contains(got, "# user change\n") {
+		t.Fatal("repaired config lost user comment")
+	}
 	if err := store.restore(home, dir); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := os.Stat(path); !os.IsNotExist(err) {
-		t.Fatal("expected absent original")
+	if got := read(t, path); !strings.Contains(got, "# user change\n") || strings.Contains(got, providerID) {
+		t.Fatalf("unexpected restored config: %q", got)
 	}
 }
 
@@ -175,10 +196,17 @@ func TestInlineProviderAndNameCollision(t *testing.T) {
 	if err := store.restore(home, dir); err != nil {
 		t.Fatal(err)
 	}
-	collision := "[model_providers.keydock-connect]\nname = 'user'\n"
+	collision := "[model_providers.keydock-connect]\nname = 'user'\n[projects.'/work']\ntrust_level = 'trusted'\n"
 	mustWrite(t, path, collision)
-	if err := store.apply(home, dir, gateway, "test", "sample-key"); err == nil || read(t, path) != collision {
-		t.Fatal("foreign provider overwritten")
+	if err := store.apply(home, dir, gateway, "test", "sample-key"); err != nil {
+		t.Fatalf("collision should be backed up and repaired: %v", err)
+	}
+	backups := listBackups(t, home)
+	if len(backups) != 1 || read(t, backups[0]) != collision {
+		t.Fatalf("expected backup of colliding config, got %v", backups)
+	}
+	if !store.matches(home, dir, gateway, "test", "sample-key") || !strings.Contains(read(t, path), "[projects.'/work']") {
+		t.Fatal("repaired config did not preserve user project or apply keydock profile")
 	}
 }
 
@@ -409,7 +437,7 @@ func TestMatchingModelRejectsProviderAndAuthEdits(t *testing.T) {
 	if err := store.setModel(home, dir, "https://different.example.test/v1", "selected", "sample-key"); !errors.Is(err, profileMismatch) {
 		t.Fatalf("selector accepted the wrong gateway: %v", err)
 	}
-	for _, change := range [][2]string{
+	for i, change := range [][2]string{
 		{`model_provider = "keydock-connect"`, `model_provider = "openai"`},
 		{gateway, "https://different.example.test/v1"},
 		{`args = ["--credential"]`, `args = ["--different"]`},
@@ -419,15 +447,25 @@ func TestMatchingModelRejectsProviderAndAuthEdits(t *testing.T) {
 		if model, err := store.matchingModel(home, dir, gateway, "sample-key"); model != "" || !errors.Is(err, conflict) {
 			t.Fatalf("changed provider was reported ready: %q, %v", model, err)
 		}
-		if err := store.apply(home, dir, gateway, "selected", "sample-key"); !errors.Is(err, conflict) {
-			t.Fatalf("changed provider accepted a new configuration: %v", err)
-		}
-		if err := store.setModel(home, dir, gateway, "selected", "sample-key"); !errors.Is(err, conflict) {
-			t.Fatalf("selector accepted a changed provider: %v", err)
-		}
 		if got := read(t, path); got != edited {
-			t.Fatal("provider edit was overwritten")
+			t.Fatal("read-only check modified config")
 		}
+		if i%2 == 0 {
+			if err := store.apply(home, dir, gateway, "selected", "sample-key"); err != nil {
+				t.Fatalf("apply should back up and repair changed provider: %v", err)
+			}
+		} else {
+			if err := store.setModel(home, dir, gateway, "selected", "sample-key"); err != nil {
+				t.Fatalf("setModel should back up and repair changed provider: %v", err)
+			}
+		}
+		if !store.matches(home, dir, gateway, "selected", "sample-key") {
+			t.Fatal("repaired config did not match expected model and profile")
+		}
+		managed = read(t, path)
+	}
+	if backups := listBackups(t, home); len(backups) != 3 {
+		t.Fatalf("expected 3 unique backups, got %d (%v)", len(backups), backups)
 	}
 }
 
@@ -621,5 +659,122 @@ func TestStateReadsModelAndSelectionInOnePass(t *testing.T) {
 	}
 	if _, configured, _ = store.state(home, dir, gateway, "token-a"); configured {
 		t.Fatal("a restored configuration still reported the KeyDock provider")
+	}
+}
+
+func TestRecoverPreservesExternalProviderForRestore(t *testing.T) {
+	store, home, dir := testStore(t), t.TempDir(), t.TempDir()
+	path := filepath.Join(home, "config.toml")
+	if err := store.apply(home, dir, gateway, "assigned", "key-1"); err != nil {
+		t.Fatal(err)
+	}
+	switched := strings.Replace(read(t, path), `model_provider = "keydock-connect"`, `model_provider = "openai"`, 1)
+	switched = strings.Replace(switched, `model = "assigned"`, `model = "o3"`, 1) + "\n[projects.'/team']\ntrust_level = 'trusted'\n"
+	mustWrite(t, path, switched)
+
+	if err := store.apply(home, dir, gateway, "new-default", "key-2"); err != nil {
+		t.Fatal(err)
+	}
+	backups := listBackups(t, home)
+	if len(backups) != 1 || read(t, backups[0]) != switched {
+		t.Fatalf("expected backup of switched config, got %v", backups)
+	}
+	if !store.matches(home, dir, gateway, "new-default", "key-2") {
+		t.Fatal("repaired config does not match new profile")
+	}
+	if err := store.restore(home, dir); err != nil {
+		t.Fatal(err)
+	}
+	restored := read(t, path)
+	for _, want := range []string{`model_provider = "openai"`, `model = "o3"`, `[projects.'/team']`} {
+		if !strings.Contains(restored, want) {
+			t.Fatalf("restore lost %q in %q", want, restored)
+		}
+	}
+	if strings.Contains(restored, providerID) {
+		t.Fatalf("restore left keydock provider behind: %q", restored)
+	}
+}
+
+func TestRecoverCorruptedAndDeletedAndInvalidTypeConfigs(t *testing.T) {
+	store, home, dir := testStore(t), t.TempDir(), t.TempDir()
+	path := filepath.Join(home, "config.toml")
+
+	// Corrupted TOML on first connect.
+	const broken = "model = [unclosed\n"
+	mustWrite(t, path, broken)
+	if err := store.apply(home, dir, gateway, "model-a", "key-a"); err != nil {
+		t.Fatalf("corrupted TOML recovery failed: %v", err)
+	}
+	if !store.matches(home, dir, gateway, "model-a", "key-a") {
+		t.Fatal("repaired config from corrupted TOML does not match")
+	}
+	backups := listBackups(t, home)
+	if len(backups) != 1 || read(t, backups[0]) != broken {
+		t.Fatalf("expected backup of broken TOML, got %v", backups)
+	}
+
+	// Deleted config.toml while active.
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.apply(home, dir, gateway, "model-b", "key-b"); err != nil {
+		t.Fatalf("deleted config recovery failed: %v", err)
+	}
+	if !store.matches(home, dir, gateway, "model-b", "key-b") {
+		t.Fatal("recreated config does not match")
+	}
+	if len(listBackups(t, home)) != 1 {
+		t.Fatal("deleted config should not create an extra backup file")
+	}
+
+	// Invalid field types in valid TOML.
+	const badTypes = "model = 123\nmodel_providers = \"bad\"\nmcp_servers = \"bad\"\ndeveloper_instructions = 42\n[features]\nkeep = true\n"
+	mustWrite(t, path, badTypes)
+	if err := store.apply(home, dir, gateway, "model-c", "key-c"); err != nil {
+		t.Fatalf("invalid types recovery failed: %v", err)
+	}
+	if !store.matches(home, dir, gateway, "model-c", "key-c") {
+		t.Fatal("repaired config from invalid types does not match")
+	}
+	if !strings.Contains(read(t, path), "keep = true") {
+		t.Fatal("repaired config from invalid types lost unrelated settings")
+	}
+	if len(listBackups(t, home)) != 2 {
+		t.Fatal("expected second backup for invalid types config")
+	}
+}
+
+func TestRecoverAfterInterruptedPendingAndExternalEdit(t *testing.T) {
+	store, home, dir := testStore(t), t.TempDir(), t.TempDir()
+	path := filepath.Join(home, "config.toml")
+	originalSeal := store.seal
+	count := 0
+	store.seal = func(data []byte) ([]byte, error) {
+		count++
+		if count == 2 {
+			return nil, errors.New("synthetic crash after write")
+		}
+		return originalSeal(data)
+	}
+	if err := store.apply(home, dir, gateway, "model-a", "key-a"); err == nil {
+		t.Fatal("expected synthetic crash")
+	}
+	store.seal = originalSeal
+	const external = "model = 'custom'\nmodel_provider = 'other'\n"
+	mustWrite(t, path, external)
+
+	if _, err := store.matchingModel(home, dir, gateway, "key-a"); !errors.Is(err, conflict) {
+		t.Fatalf("expected conflict on read-only check after pending+external edit, got %v", err)
+	}
+	if err := store.apply(home, dir, gateway, "model-b", "key-b"); err != nil {
+		t.Fatalf("apply should recover from pending+external edit: %v", err)
+	}
+	if !store.matches(home, dir, gateway, "model-b", "key-b") {
+		t.Fatal("recovered config does not match")
+	}
+	backups := listBackups(t, home)
+	if len(backups) != 1 || read(t, backups[0]) != external {
+		t.Fatalf("expected backup of external edit after pending crash, got %v", backups)
 	}
 }

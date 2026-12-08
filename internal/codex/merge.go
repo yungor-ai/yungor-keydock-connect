@@ -348,3 +348,166 @@ func (s *state) unconfigured(current snapshot) (snapshot, error) {
 	}
 	return snapshot{true, result, current.Mode}, nil
 }
+
+// sanitizeForKeyDock strips any existing KeyDock provider/MCP block and invalid
+// managed fields from a modified config.toml while preserving all unrelated
+// user settings and comments. It returns false if the file cannot be safely
+// parsed or cleaned as TOML.
+func sanitizeForKeyDock(current snapshot, s *state) (snapshot, bool) {
+	if !current.Present {
+		return snapshot{}, true
+	}
+	live, err := parseSettings(current.Data)
+	if err != nil {
+		return snapshot{}, false
+	}
+	var original map[string]any
+	var originalValues map[string]string
+	if s != nil && s.Original.Present {
+		if parsed, err := parseSettings(s.Original.Data); err == nil {
+			original = parsed
+			originalValues = rootLiterals(s.Original.Data)
+		}
+	}
+	isKeyDockProvider := live["model_provider"] == providerID
+	bom := []byte{0xef, 0xbb, 0xbf}
+	body := bytes.TrimPrefix(current.Data, bom)
+	hasBOM := len(body) != len(current.Data)
+	if mcpValues(live) != nil {
+		cleaned, err := rewriteMCPServer(body, "")
+		if err != nil {
+			return snapshot{}, false
+		}
+		body = cleaned
+	}
+	var edits []edit
+	var p unstable.Parser
+	p.Reset(body)
+	var table []string
+	for p.NextExpression() {
+		n := p.Expression()
+		switch n.Kind {
+		case unstable.Table, unstable.ArrayTable:
+			table = keys(n)
+			if len(table) >= 2 && table[0] == "model_providers" && table[1] == providerID {
+				edits = append(edits, removeHeader(body, n))
+			}
+		case unstable.KeyValue:
+			path := append(append([]string(nil), table...), keys(n)...)
+			expr := n.Raw
+			if len(path) == 1 && path[0] == instructionsKey {
+				if n.Value().Kind != unstable.String {
+					edits = append(edits, removeExpression(body, int(expr.Offset), int(expr.Offset+expr.Length)))
+					continue
+				}
+				if s == nil || s.Active == nil || s.Active.ImageInstructions == "" {
+					continue
+				}
+				value, ok := live[instructionsKey].(string)
+				if !ok {
+					continue
+				}
+				before, after, found := strings.Cut(value, s.Active.ImageInstructions)
+				if !found {
+					before, after, found = strings.Cut(value, strings.TrimPrefix(s.Active.ImageInstructions, "\n\n"))
+				}
+				if !found {
+					continue
+				}
+				remaining := before + after
+				if _, had := original[instructionsKey]; !had && remaining == "" {
+					edits = append(edits, removeExpression(body, int(expr.Offset), int(expr.Offset+expr.Length)))
+				} else {
+					replacement := quoted(remaining)
+					if original != nil && remaining == original[instructionsKey] {
+						replacement = originalValues[instructionsKey]
+					}
+					r := n.Value().Raw
+					edits = append(edits, edit{int(r.Offset), int(r.Offset + r.Length), replacement})
+				}
+			} else if len(path) == 1 && (path[0] == "model" || path[0] == "model_provider") {
+				if n.Value().Kind != unstable.String {
+					edits = append(edits, removeExpression(body, int(expr.Offset), int(expr.Offset+expr.Length)))
+					continue
+				}
+				if !isKeyDockProvider {
+					continue
+				}
+				if raw, ok := originalValues[path[0]]; ok && (path[0] != "model_provider" || original["model_provider"] != providerID) {
+					r := n.Value().Raw
+					edits = append(edits, edit{int(r.Offset), int(r.Offset + r.Length), raw})
+				} else {
+					edits = append(edits, removeExpression(body, int(expr.Offset), int(expr.Offset+expr.Length)))
+				}
+			} else if len(path) >= 2 && path[0] == "model_providers" && path[1] == providerID {
+				edits = append(edits, removeExpression(body, int(expr.Offset), int(expr.Offset+expr.Length)))
+			} else if len(path) == 1 && path[0] == "model_providers" {
+				if n.Value().Kind == unstable.InlineTable {
+					if e, ok := inlineProviderEdit(body, n.Value()); ok {
+						edits = append(edits, e)
+					}
+				} else if _, ok := live["model_providers"].(map[string]any); !ok {
+					edits = append(edits, removeExpression(body, int(expr.Offset), int(expr.Offset+expr.Length)))
+				}
+			} else if len(path) == 1 && path[0] == "mcp_servers" {
+				if _, ok := live["mcp_servers"].(map[string]any); !ok {
+					edits = append(edits, removeExpression(body, int(expr.Offset), int(expr.Offset+expr.Length)))
+				}
+			}
+		}
+	}
+	sort.Slice(edits, func(i, j int) bool { return edits[i].start < edits[j].start })
+	var output bytes.Buffer
+	if hasBOM {
+		output.Write(bom)
+	}
+	if isKeyDockProvider {
+		if raw, hadModel := originalValues["model"]; hadModel && live["model"] == nil {
+			output.WriteString("model = " + raw + lineEnding(body))
+		}
+	}
+	last := 0
+	for _, e := range edits {
+		if e.start < last || e.end > len(body) {
+			return snapshot{}, false
+		}
+		output.Write(body[last:e.start])
+		output.WriteString(e.value)
+		last = e.end
+	}
+	output.Write(body[last:])
+	result := output.Bytes()
+	parsed, err := parseSettings(result)
+	if err != nil || providerValues(parsed) != nil || mcpValues(parsed) != nil {
+		return snapshot{}, false
+	}
+	if (s == nil || !s.Original.Present) && len(bytes.TrimSpace(bytes.TrimPrefix(result, bom))) == 0 {
+		return snapshot{}, true
+	}
+	return snapshot{true, result, current.Mode}, true
+}
+
+func (rev *revision) recover(s *state, current snapshot) (snapshot, []byte, error) {
+	rev.ImageInstructions = ""
+	rev.MCP = false
+	rev.MCPConfigVersion = currentMCPConfigVersion
+	if baseline, ok := sanitizeForKeyDock(current, s); ok {
+		if data, err := rev.render(baseline.Data, nil); err == nil {
+			return baseline, data, nil
+		}
+	}
+	rev.ImageInstructions = ""
+	rev.MCP = false
+	rev.MCPConfigVersion = currentMCPConfigVersion
+	data, err := rev.render(nil, nil)
+	if err != nil {
+		return snapshot{}, nil, err
+	}
+	var baseline snapshot
+	if s != nil && s.Active != nil && s.Original.Present {
+		if _, parseErr := parseSettings(s.Original.Data); parseErr == nil {
+			baseline = s.Original
+		}
+	}
+	return baseline, data, nil
+}
