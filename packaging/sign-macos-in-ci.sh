@@ -70,11 +70,19 @@ scratch=$(mktemp -d "$RUNNER_TEMP/keydock-signing.XXXXXX")
 keychain="$scratch/release.keychain-db"
 certificate="$scratch/developer-id.p12"
 notary_key="$scratch/notary.p8"
+original_search_list=()
+search_list_changed=false
 cleanup() {
+    if [[ "$search_list_changed" == true ]]; then
+        security list-keychains -d user -s ${original_search_list[@]+"${original_search_list[@]}"} >/dev/null ||
+            echo 'Could not restore the original keychain search list.' >&2
+    fi
     security delete-keychain "$keychain" >/dev/null 2>&1 || true
     rm -rf -- "$scratch"
 }
 trap cleanup EXIT
+stage='decoding release credentials'
+trap 'printf "macOS release failed while %s.\n" "$stage" >&2' ERR
 
 if [[ "$mode" == api ]]; then
     printf '%s' "$MACOS_DEVELOPER_ID_P12_BASE64" | base64 -D > "$certificate"
@@ -85,14 +93,26 @@ else
     cert_password=$APPLE_CERTIFICATE_PASSWORD
 fi
 
+stage='reading the keychain search list'
+search_list=$(security list-keychains -d user)
+while IFS= read -r entry; do
+    if [[ "$entry" =~ ^[[:space:]]*\"(.*)\"[[:space:]]*$ ]]; then
+        original_search_list+=("${BASH_REMATCH[1]}")
+    fi
+done <<< "$search_list"
+
+stage='creating and unlocking the release keychain'
 keychain_password=$(openssl rand -hex 24)
 security create-keychain -p "$keychain_password" "$keychain"
-security set-keychain-settings -lut 5400 "$keychain"
 security unlock-keychain -p "$keychain_password" "$keychain"
-security import "$certificate" -f pkcs12 -k "$keychain" -P "$cert_password" -T /usr/bin/codesign
+security set-keychain-settings -lut 5400 "$keychain"
+stage='importing the Developer ID identity'
+security import "$certificate" -f pkcs12 -k "$keychain" -P "$cert_password" -T /usr/bin/codesign -T /usr/bin/security
+stage='authorizing codesign to use the private key'
 security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$keychain_password" "$keychain" >/dev/null
 unset cert_password
 
+stage='identifying the Developer ID certificate'
 identities=$(security find-identity -v -p codesigning "$keychain")
 identity=$(awk '/"Developer ID Application:/ { count++; identity = $2 } END { if (count == 1) print identity }' <<<"$identities")
 if [[ ! "$identity" =~ ^[0-9A-F]{40}$ ]]; then
@@ -100,6 +120,12 @@ if [[ ! "$identity" =~ ^[0-9A-F]{40}$ ]]; then
     exit 1
 fi
 
+# codesign also uses the search list to build the signing certificate chain.
+stage='adding the release keychain to the search list'
+security list-keychains -d user -s "$keychain" ${original_search_list[@]+"${original_search_list[@]}"}
+search_list_changed=true
+
+stage='storing and validating Apple notarization credentials'
 profile=keydock-release
 if [[ "$mode" == api ]]; then
     xcrun notarytool store-credentials "$profile" --keychain "$keychain" \
@@ -124,5 +150,6 @@ unset APPLE_CERTIFICATE_BASE64 APPLE_CERTIFICATE_PASSWORD APPLE_ID
 unset APPLE_APP_SPECIFIC_PASSWORD APPLE_TEAM_ID
 unset keychain_password
 
+stage='building, signing, and notarizing the disk image'
 KEYDOCK_CODESIGN_IDENTITY="$identity" KEYDOCK_NOTARY_PROFILE="$profile" KEYDOCK_NOTARY_KEYCHAIN="$keychain" \
     bash packaging/build-macos.sh

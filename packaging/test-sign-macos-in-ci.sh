@@ -27,6 +27,9 @@ printf '%s\n' "$cmd \$*" >> "$work/tool.log" 2>/dev/null
 if [ "\$1" = find-identity ]; then
     printf '  1) $identity "Developer ID Application: KeyDock (Y29QZHZ797)"\n'
 fi
+if [ "$cmd" = security ] && [ "\$1" = list-keychains ] && [ "\$#" = 3 ]; then
+    printf '    "/fixture/login keychain.keychain-db"\n    "/fixture/System.keychain"\n'
+fi
 exit 0
 STUB
     chmod +x "$stubs/$cmd"
@@ -132,6 +135,8 @@ expect_ok apple-complete \
     APPLE_TEAM_ID=Y29QZHZ797
 assert_log 'the Apple ID branch to pick --apple-id' 'xcrun .*--apple-id notary@example.com'
 assert_log 'the Apple ID branch to pick the team id' 'xcrun .*--team-id Y29QZHZ797'
+assert_log 'the release keychain before the original search list' 'security list-keychains -d user -s .*release.keychain-db /fixture/login keychain.keychain-db /fixture/System.keychain$'
+assert_log 'the original search list restored' 'security list-keychains -d user -s /fixture/login keychain.keychain-db /fixture/System.keychain$'
 
 expect_fail apple-team-mismatch --late \
     APPLE_CERTIFICATE_BASE64=dummy-p12 \
