@@ -146,6 +146,8 @@ func (ui *nativeWindow) build(icon *walk.Icon) error {
 			note(&ui.troubleshootingNotice),
 		},
 	}
+	codexFolderNotice := note(&ui.codexFolderNotice)
+	codexFolderNotice.Visible = false
 	checks := d.Composite{Background: colors.card, Layout: section, Children: []d.Widget{
 		d.Composite{Layout: inline, Children: []d.Widget{
 			heading("连接检查"),
@@ -167,7 +169,14 @@ func (ui *nativeWindow) build(icon *walk.Icon) error {
 			note(&ui.modelSummary),
 			note(&ui.modelNotice),
 		}},
-		subheading("设备接入检测"),
+		d.Composite{Layout: inline, Children: []d.Widget{
+			subheading("设备接入检测"),
+			d.HSpacer{},
+			d.PushButton{AssignTo: &ui.codexFolder, Text: "打开配置文件夹", UseLayoutFlags: true,
+				ToolTipText: "在文件资源管理器中打开 Codex 的 config.toml 所在文件夹",
+				MinSize:     d.Size{Width: 116, Height: 28}, OnClicked: ui.openCodexConfigFolder},
+		}},
+		codexFolderNotice,
 		ui.checkGrid(connectionStages),
 		troubleshooting,
 		d.Composite{Layout: inline, Children: []d.Widget{
@@ -292,7 +301,7 @@ func (ui *nativeWindow) renderNetworkAction() {
 func (ui *nativeWindow) revealFocusedControls() {
 	// ScrollView does not scroll focused children into view during keyboard navigation.
 	for _, control := range []walk.Widget{ui.server, ui.key, ui.connect, ui.proxyModes, ui.proxy, ui.accessCheck,
-		ui.modelChoices, ui.reloadModels, ui.saveModel, ui.timeSettings, ui.recheck} {
+		ui.modelChoices, ui.reloadModels, ui.saveModel, ui.codexFolder, ui.timeSettings, ui.recheck} {
 		control.FocusedChanged().Attach(func() {
 			if !control.Focused() {
 				return

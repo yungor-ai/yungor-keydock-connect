@@ -203,6 +203,15 @@ func kdMacRecheckNetwork() {
 //export kdMacProxyMode
 func kdMacProxyMode() C.int { return cProxyMode(window.controller.ActiveProxyMode()) }
 
+//export kdMacCodexConfigFolder
+func kdMacCodexConfigFolder() *C.char {
+	dir, err := window.controller.EnsureCodexConfigFolder()
+	if err != nil {
+		return nil
+	}
+	return C.CString(dir)
+}
+
 //export kdMacAction
 func kdMacAction(action C.int, first, second *C.char) {
 	firstValue, secondValue := C.GoString(first), C.GoString(second)

@@ -100,14 +100,23 @@ type edit struct {
 	value      string
 }
 
-func inlineSeparator(body []byte, at int, entries map[string]any) string {
-	if len(entries) == 0 {
-		return ""
+func inlineTableInsertion(body []byte, n *unstable.Node) edit {
+	at := int(n.Raw.Offset+n.Raw.Length) - 1
+	insertion := edit{start: at, end: at}
+	var lastEnd int
+	children := n.Value().Children()
+	for children.Next() {
+		if child := children.Node(); child.Kind == unstable.KeyValue {
+			lastEnd = int(child.Raw.Offset + child.Raw.Length)
+		}
 	}
-	if bytes.HasSuffix(bytes.TrimSpace(body[:at]), []byte(",")) {
-		return " "
+	if lastEnd != 0 {
+		insertion.value = ", "
+		if inlineComma(body[:at], lastEnd) >= 0 {
+			insertion.value = " "
+		}
 	}
-	return ", "
+	return insertion
 }
 
 // Encode each additional option as one TOML assignment. Nested tables are
@@ -129,13 +138,14 @@ func extraAssignments(live map[string]any, owned ...string) ([]string, error) {
 }
 
 // Build from the original bytes on each apply so our own tables never accumulate.
-// Edit root string literals only; all existing comments and unrelated settings survive.
+// Keep unrelated settings in their original form.
 func (rev *revision) render(original []byte, previous map[string]any) ([]byte, error) {
 	if !filepath.IsAbs(rev.Command) {
 		return nil, errors.New("凭据助手路径必须为绝对路径")
 	}
 	bom := []byte{0xef, 0xbb, 0xbf}
 	body := bytes.TrimPrefix(original, bom)
+	hasBOM := len(body) != len(original)
 	var existing map[string]any
 	if err := toml.Unmarshal(body, &existing); err != nil {
 		return nil, errors.New("现有 Codex 配置不是有效的 TOML")
@@ -155,15 +165,19 @@ func (rev *revision) render(original []byte, previous map[string]any) ([]byte, e
 			return nil, errors.New("现有 mcp_servers 配置类型无效")
 		}
 		if _, found := servers[providerID]; found {
-			return nil, errors.New("现有配置已使用 keydock-connect MCP 服务名称")
+			var err error
+			body, err = rewriteMCPServer(body, "")
+			if err != nil {
+				return nil, err
+			}
 		}
 	}
 	target := map[string]string{"model": rev.Model, "model_provider": providerID}
 	var p unstable.Parser
 	p.Reset(body)
 	var edits []edit
-	inlineProvidersAt := -1
-	inlineMCPAt := -1
+	inlineProvider := edit{start: -1}
+	inlineMCP := edit{start: -1}
 	for p.NextExpression() {
 		n := p.Expression()
 		if n.Kind == unstable.Table || n.Kind == unstable.ArrayTable {
@@ -179,10 +193,10 @@ func (rev *revision) render(original []byte, previous map[string]any) ([]byte, e
 			continue
 		}
 		if name == "model_providers" && n.Value().Kind == unstable.InlineTable {
-			inlineProvidersAt = int(n.Raw.Offset+n.Raw.Length) - 1
+			inlineProvider = inlineTableInsertion(body, n)
 		}
 		if name == "mcp_servers" && n.Value().Kind == unstable.InlineTable {
-			inlineMCPAt = int(n.Raw.Offset+n.Raw.Length) - 1
+			inlineMCP = inlineTableInsertion(body, n)
 		}
 		if value, present := target[name]; present {
 			if n.Value().Kind != unstable.String {
@@ -231,25 +245,25 @@ func (rev *revision) render(original []byte, previous map[string]any) ([]byte, e
 	mcpFields = append(mcpFields, mcpExtras...)
 
 	var suffix strings.Builder
-	if inlineProvidersAt >= 0 {
+	if inlineProvider.start >= 0 {
 		// An inline table is sealed in TOML and cannot be extended using a table header.
-		separator := inlineSeparator(body, inlineProvidersAt, existing["model_providers"].(map[string]any))
 		fields := append(pairs, "auth = { "+strings.Join(auth, ", ")+" }")
-		edits = append(edits, edit{inlineProvidersAt, inlineProvidersAt, separator + providerID + " = { " + strings.Join(fields, ", ") + " }"})
+		inlineProvider.value += providerID + " = { " + strings.Join(fields, ", ") + " }"
+		edits = append(edits, inlineProvider)
 	} else {
 		header := "model_providers." + providerID
 		suffix.WriteString(newline + "[" + header + "]" + newline + strings.Join(pairs, newline) + newline + "[" + header + ".auth]" + newline + strings.Join(auth, newline) + newline)
 	}
-	if inlineMCPAt >= 0 {
-		separator := inlineSeparator(body, inlineMCPAt, existing["mcp_servers"].(map[string]any))
-		edits = append(edits, edit{inlineMCPAt, inlineMCPAt, separator + providerID + " = { " + strings.Join(mcpFields, ", ") + " }"})
+	if inlineMCP.start >= 0 {
+		inlineMCP.value += providerID + " = { " + strings.Join(mcpFields, ", ") + " }"
+		edits = append(edits, inlineMCP)
 	} else {
 		header := "mcp_servers." + providerID
 		suffix.WriteString(newline + "[" + header + "]" + newline + strings.Join(mcpFields, newline) + newline)
 	}
 	sort.Slice(edits, func(i, j int) bool { return edits[i].start < edits[j].start })
 	var out bytes.Buffer
-	if len(body) != len(original) {
+	if hasBOM {
 		out.Write(bom)
 	}
 	out.WriteString(prefix.String())

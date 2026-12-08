@@ -34,6 +34,7 @@ static NSString *const reopenNotification = @"ai.yungor.keydock-connect.reopen";
 @property NSTextField *proxyUpdated;
 @property NSTextField *proxyNotice;
 @property NSTextField *accessNotice;
+@property NSTextField *codexFolderNotice;
 @property NSTextField *toolsNotice;
 @property NSTextField *operationNotice;
 @property NSTextField *hint;
@@ -44,6 +45,7 @@ static NSString *const reopenNotification = @"ai.yungor.keydock-connect.reopen";
 @property NSButton *softwareButton;
 @property NSButton *updateButton;
 @property NSButton *accessCheckButton;
+@property NSButton *codexFolderButton;
 @property NSButton *networkCheckButton;
 @property NSPopUpButton *proxyModePicker;
 @property NSButton *proxyButton;
@@ -367,6 +369,12 @@ static NSGridView *checkGrid(NSArray<NSArray<NSView *> *> *checks, NSUInteger st
     self.checkStatus = statuses;
     self.checkDetails = details;
     NSTextField *accessHeading = label(@"设备接入检测", 13, NSFontWeightSemibold, primary);
+    self.codexFolderButton = [self button:@"打开配置文件夹" action:@selector(openCodexConfigFolder:)];
+    self.codexFolderButton.toolTip = @"在访达中打开 Codex 的 config.toml 所在文件夹";
+    self.codexFolderButton.accessibilityIdentifier = @"keydock.codex-config-folder";
+    NSStackView *accessHeader = stack(@[accessHeading, [NSView new], self.codexFolderButton],
+                                      NSUserInterfaceLayoutOrientationHorizontal, 8);
+    self.codexFolderNotice = wrappedLabel(@"", 13, secondary);
     self.hint = wrappedLabel(@"", 13, primary);
     NSTextField *troubleshootingTitle = label(@"代理故障排查", 13, NSFontWeightSemibold, primary);
     KDSurface *troubleshooting = surface(column(@[troubleshootingTitle, self.hint], 4), warning, NSEdgeInsetsMake(7, 10, 8, 10));
@@ -381,11 +389,12 @@ static NSGridView *checkGrid(NSArray<NSArray<NSView *> *> *checks, NSUInteger st
     KDSurface *divider = surface(nil, badge, NSEdgeInsetsMake(0, 0, 0, 0));
     [divider.heightAnchor constraintEqualToConstant:1].active = YES;
     KDSurface *checkCard = surface(rows(@[checkHeader, self.accessNotice, self.modelControls, self.modelDetails, self.modelNotice,
-                                         accessHeading, checkGrid(results, KD_CHECK_DEVICE, KD_CHECK_GOOGLE),
+                                         accessHeader, self.codexFolderNotice, checkGrid(results, KD_CHECK_DEVICE, KD_CHECK_GOOGLE),
                                          troubleshooting, divider, networkHeader, checkGrid(results, KD_CHECK_GOOGLE, stages.count)], 7),
                                   card, sectionInsets);
     checkCard.cornerRadius = 10;
     showRow(self.accessNotice, NO);
+    showRow(self.codexFolderNotice, NO);
     showRow(self.modelControls, NO);
     showRow(self.modelDetails, NO);
     showRow(self.modelNotice, NO);
@@ -476,7 +485,8 @@ static NSGridView *checkGrid(NSArray<NSArray<NSView *> *> *checks, NSUInteger st
     self.accessCheckButton.nextKeyView = self.modelPicker;
     self.modelPicker.nextKeyView = self.refreshModelsButton;
     self.refreshModelsButton.nextKeyView = self.saveModelButton;
-    self.saveModelButton.nextKeyView = self.networkCheckButton;
+    self.saveModelButton.nextKeyView = self.codexFolderButton;
+    self.codexFolderButton.nextKeyView = self.networkCheckButton;
     self.networkCheckButton.nextKeyView = self.softwareButton;
     self.softwareButton.nextKeyView = self.updateButton;
     self.updateButton.nextKeyView = self.exportButton;
@@ -537,6 +547,7 @@ static NSGridView *checkGrid(NSArray<NSArray<NSView *> *> *checks, NSUInteger st
     self.softwareButton.enabled = idle;
     self.updateButton.enabled = idle;
     self.accessCheckButton.enabled = idle && self.paired;
+    self.codexFolderButton.enabled = idle;
     self.networkCheckButton.enabled = !self.networkChecking && !self.quitting;
     self.server.enabled = idle;
     self.deviceKey.enabled = idle;
@@ -757,6 +768,18 @@ static NSGridView *checkGrid(NSArray<NSArray<NSView *> *> *checks, NSUInteger st
     if (self.busy || self.quitting || !self.paired) return;
     [self resetAccessChecks];
     [self runAction:KD_RECHECK_ACCESS first:nil second:nil progress:@"正在检查设备接入…" inField:self.accessNotice];
+}
+
+- (void)openCodexConfigFolder:(id)sender {
+    char *value = kdMacCodexConfigFolder();
+    if (!value) {
+        [self showNotice:@"无法访问 Codex 配置文件夹。" failure:YES inField:self.codexFolderNotice];
+        return;
+    }
+    NSURL *folder = [NSURL fileURLWithPath:str(value) isDirectory:YES];
+    free(value);
+    BOOL opened = [NSWorkspace.sharedWorkspace openURL:folder];
+    [self showNotice:opened ? @"" : @"无法打开 Codex 配置文件夹。" failure:!opened inField:self.codexFolderNotice];
 }
 
 - (void)recheckNetwork:(id)sender {

@@ -114,6 +114,21 @@ func (c *Controller) snapshot() enrollment { c.mu.RLock(); defer c.mu.RUnlock();
 
 func (c *Controller) ServerURL() string { return c.snapshot().ServerURL }
 
+// EnsureCodexConfigFolder prepares the folder for an explicit file-manager action.
+func (c *Controller) EnsureCodexConfigFolder() (string, error) {
+	if c.home == "" {
+		return "", errors.New("缺少 Codex 配置目录")
+	}
+	dir, err := filepath.Abs(c.home)
+	if err != nil {
+		return "", err
+	}
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return "", err
+	}
+	return dir, nil
+}
+
 func (c *Controller) ProxyAddress() string {
 	if local, ok := c.proxy.(interface{ ProxyAddress() string }); ok {
 		return local.ProxyAddress()

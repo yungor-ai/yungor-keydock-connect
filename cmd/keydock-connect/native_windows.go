@@ -41,6 +41,7 @@ type nativeWindow struct {
 	subscriptionHint              *walk.TextLabel
 	proxyNotice                   *walk.TextLabel
 	accessNotice                  *walk.TextLabel
+	codexFolderNotice             *walk.TextLabel
 	clockHint                     *walk.TextLabel
 	troubleshootingNotice         *walk.TextLabel
 	troubleshooting               *walk.Composite
@@ -52,6 +53,7 @@ type nativeWindow struct {
 	connect, proxy, restore       *walk.PushButton
 	export, recheck, timeSettings *walk.PushButton
 	accessCheck                   *walk.PushButton
+	codexFolder                   *walk.PushButton
 	downloads, checkUpdates       *walk.PushButton
 	state                         desktop.State
 	cleaned                       bool
@@ -302,6 +304,7 @@ func (ui *nativeWindow) enable() {
 	ui.key.SetEnabled(idle)
 	ui.connect.SetEnabled(idle)
 	ui.accessCheck.SetEnabled(idle && ui.state.Paired)
+	ui.codexFolder.SetEnabled(idle)
 	ui.restore.SetEnabled(idle && ui.state.Restorable)
 	ui.export.SetEnabled(idle)
 	ui.timeSettings.SetEnabled(idle)
@@ -310,6 +313,19 @@ func (ui *nativeWindow) enable() {
 	ui.enableModelControls()
 	ui.renderProxy()
 	ui.renderNetworkAction()
+}
+
+func (ui *nativeWindow) openCodexConfigFolder() {
+	dir, err := ui.controller.EnsureCodexConfigFolder()
+	if err != nil {
+		ui.setNotice(ui.codexFolderNotice, "无法访问 Codex 配置文件夹。", ui.colors.danger)
+		return
+	}
+	if err := windows.ShellExecute(windows.Handle(ui.window.Handle()), nil, windows.StringToUTF16Ptr(dir), nil, nil, win.SW_SHOWNORMAL); err != nil {
+		ui.setNotice(ui.codexFolderNotice, "无法打开 Codex 配置文件夹。", ui.colors.danger)
+		return
+	}
+	ui.setNotice(ui.codexFolderNotice, "", ui.colors.muted)
 }
 
 func (ui *nativeWindow) openTimeSettings() {

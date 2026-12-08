@@ -2,7 +2,10 @@ package codex
 
 import (
 	"bytes"
+	"maps"
+	"math"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 
@@ -26,6 +29,23 @@ func mcpValues(doc map[string]any) map[string]any {
 	servers, _ := doc["mcp_servers"].(map[string]any)
 	server, _ := servers[providerID].(map[string]any)
 	return server
+}
+
+// TOML values may include NaN, which differs from itself under reflect.DeepEqual.
+func sameTOMLValue(before, after any) bool {
+	switch a := before.(type) {
+	case map[string]any:
+		b, ok := after.(map[string]any)
+		return ok && maps.EqualFunc(a, b, sameTOMLValue)
+	case []any:
+		b, ok := after.([]any)
+		return ok && slices.EqualFunc(a, b, sameTOMLValue)
+	case float64:
+		b, ok := after.(float64)
+		return ok && (a == b || math.IsNaN(a) && math.IsNaN(b))
+	default:
+		return reflect.DeepEqual(before, after)
+	}
 }
 
 // Compare only the keys Connect wrote. Other settings belong to Codex or the user.
@@ -148,10 +168,6 @@ func inlineProviderEdit(body []byte, n *unstable.Node) (edit, bool) {
 	return edit{}, false
 }
 
-func (s *state) managedSection(section string) bool {
-	return section == "model_providers" || (s.Active != nil && s.Active.MCP && section == "mcp_servers")
-}
-
 func (s *state) managedSettings(current snapshot) (map[string]any, error) {
 	if s.Active == nil || !current.Present {
 		return nil, conflict
@@ -195,6 +211,23 @@ func (s *state) unconfigured(current snapshot) (snapshot, error) {
 	originalValues := rootLiterals(s.Original.Data)
 	bom := []byte{0xef, 0xbb, 0xbf}
 	body := bytes.TrimPrefix(current.Data, bom)
+	hasBOM := len(body) != len(current.Data)
+	originalServers, _ := original["mcp_servers"].(map[string]any)
+	displacedServer, restoreDisplacedServer := originalServers[providerID]
+	if s.Active.MCP {
+		var replacement string
+		if restoreDisplacedServer {
+			var encoded bytes.Buffer
+			if err := toml.NewEncoder(&encoded).SetTablesInline(true).Encode(map[string]any{providerID: displacedServer}); err != nil {
+				return snapshot{}, conflict
+			}
+			replacement = strings.TrimSuffix(encoded.String(), "\n")
+		}
+		body, err = rewriteMCPServer(body, replacement)
+		if err != nil {
+			return snapshot{}, err
+		}
+	}
 	var edits []edit
 	var p unstable.Parser
 	p.Reset(body)
@@ -204,7 +237,7 @@ func (s *state) unconfigured(current snapshot) (snapshot, error) {
 		switch n.Kind {
 		case unstable.Table, unstable.ArrayTable:
 			table = keys(n)
-			if len(table) >= 2 && s.managedSection(table[0]) && table[1] == providerID {
+			if len(table) >= 2 && table[0] == "model_providers" && table[1] == providerID {
 				edits = append(edits, removeHeader(body, n))
 			}
 		case unstable.KeyValue:
@@ -244,9 +277,9 @@ func (s *state) unconfigured(current snapshot) (snapshot, error) {
 				} else {
 					edits = append(edits, removeExpression(body, int(expr.Offset), int(expr.Offset+expr.Length)))
 				}
-			} else if len(path) >= 2 && s.managedSection(path[0]) && path[1] == providerID {
+			} else if len(path) >= 2 && path[0] == "model_providers" && path[1] == providerID {
 				edits = append(edits, removeExpression(body, int(expr.Offset), int(expr.Offset+expr.Length)))
-			} else if len(path) == 1 && s.managedSection(path[0]) && n.Value().Kind == unstable.InlineTable {
+			} else if len(path) == 1 && path[0] == "model_providers" && n.Value().Kind == unstable.InlineTable {
 				e, ok := inlineProviderEdit(body, n.Value())
 				if !ok {
 					return snapshot{}, conflict
@@ -257,7 +290,7 @@ func (s *state) unconfigured(current snapshot) (snapshot, error) {
 	}
 	sort.Slice(edits, func(i, j int) bool { return edits[i].start < edits[j].start })
 	var output bytes.Buffer
-	if len(body) != len(current.Data) {
+	if hasBOM {
 		output.Write(bom)
 	}
 	if raw, hadModel := originalValues["model"]; hadModel && live["model"] == nil {
@@ -287,7 +320,11 @@ func (s *state) unconfigured(current snapshot) (snapshot, error) {
 	var servers map[string]any
 	if s.Active.MCP {
 		servers, _ = live["mcp_servers"].(map[string]any)
-		delete(servers, providerID)
+		if restoreDisplacedServer {
+			servers[providerID] = displacedServer
+		} else {
+			delete(servers, providerID)
+		}
 	}
 	back, err := parseSettings(result)
 	if err != nil {
@@ -303,7 +340,7 @@ func (s *state) unconfigured(current snapshot) (snapshot, error) {
 			delete(live, "mcp_servers")
 		}
 	}
-	if !reflect.DeepEqual(live, back) {
+	if !sameTOMLValue(live, back) {
 		return snapshot{}, conflict
 	}
 	if !s.Original.Present && len(bytes.TrimSpace(bytes.TrimPrefix(result, bom))) == 0 {

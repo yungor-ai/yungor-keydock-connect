@@ -3,6 +3,7 @@ package codex
 import (
 	"errors"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -78,7 +79,7 @@ func TestMCPConfigAndNeighborPreservation(t *testing.T) {
 	}
 }
 
-func TestInlineMCPAndCollision(t *testing.T) {
+func TestInlineMCP(t *testing.T) {
 	store, home, dir := testStore(t), t.TempDir(), t.TempDir()
 	path := filepath.Join(home, "config.toml")
 	const original = "mcp_servers = { existing = { command = 'helper' } }\n"
@@ -96,10 +97,76 @@ func TestInlineMCPAndCollision(t *testing.T) {
 		t.Fatalf("inline MCP restore failed: %s", got)
 	}
 
-	const collision = "[mcp_servers.keydock-connect]\ncommand = 'user-owned'\n"
-	mustWrite(t, path, collision)
-	if err := store.apply(home, dir, gateway, "gpt-6.2-sol", "secret-token"); err == nil || read(t, path) != collision {
-		t.Fatal("foreign MCP server overwritten")
+}
+
+func TestReplaceExistingMCPRegistration(t *testing.T) {
+	tests := map[string]string{
+		"tables": "\ufeff# copy of old config\r\n[mcp_servers.keydock-connect]\r\nurl = 'https://old.example/mcp'\r\nenabled = false\r\n" +
+			"[mcp_servers.keydock-connect.http_headers]\r\nold = 'example'\r\n[mcp_servers.neighbor]\r\ncommand = 'keep-this'\r\n",
+		"nonfinite values": "[mcp_servers.keydock-connect]\ncommand = 'old'\nfuture_settings = { thresholds = [nan, inf, -inf] }\n" +
+			"[mcp_servers.neighbor]\ncommand = 'keep-this'\n",
+		"parent table":  "[mcp_servers] # servers\n'keydock-connect'.command = 'old'\n'keydock-connect'.args = ['old-arg']\nneighbor = {command = 'keep-this'}\n",
+		"root dotted":   "mcp_servers.keydock-connect.command = 'old'\nmcp_servers.neighbor.command = 'keep-this'\n",
+		"inline dotted": "mcp_servers = { keydock-connect.command = 'old', neighbor = { command = 'keep-this' }, keydock-connect.args = ['old-arg'] }\n",
+		"inline comments": "mcp_servers = {\nkeydock-connect.command = 'old',\n# Keep the neighbor\nneighbor = { command = 'keep-this' },\n" +
+			"keydock-connect.args = ['old-arg'] # retained comment\n}\n",
+		"inline trailing comma": "mcp_servers = {\nkeydock-connect.command = 'old',\nneighbor = { command = 'keep-this' }, # kept with trailing comma\n}\n",
+		"inline server":         "mcp_servers = { neighbor = { command = 'keep-this' }, keydock-connect = { command = 'old' } }\n",
+		"invalid server value":  "[mcp_servers.neighbor]\ncommand = 'keep-this'\n[mcp_servers]\nkeydock-connect = false\n",
+	}
+	for name, original := range tests {
+		t.Run(name, func(t *testing.T) {
+			store, home, dir := testStore(t), t.TempDir(), t.TempDir()
+			path := filepath.Join(home, "config.toml")
+			mustWrite(t, path, original)
+			apply := func(base string) {
+				t.Helper()
+				if err := store.apply(home, dir, base, "gpt-6.2-sol", "secret-token"); err != nil {
+					t.Fatal(err)
+				}
+				active := read(t, path)
+				values, err := parseSettings([]byte(active))
+				if err != nil {
+					t.Fatal(err)
+				}
+				exe, _ := store.executable()
+				server := mcpValues(values)
+				if server["command"] != exe || !reflect.DeepEqual(server["args"], []any{"--mcp"}) || len(server) != 4 {
+					t.Fatalf("unexpected Connect registration: %v", server)
+				}
+				if !strings.Contains(active, "command = 'keep-this'") {
+					t.Fatal("unrelated MCP setting changed")
+				}
+				if strings.Contains(original, "# Keep the neighbor") && !strings.Contains(active, "# Keep the neighbor") {
+					t.Fatal("unrelated comment removed")
+				}
+			}
+			apply(gateway)
+			apply(gateway)
+			if err := store.restore(home, dir); err != nil {
+				t.Fatal(err)
+			}
+			if got := read(t, path); got != original {
+				t.Fatalf("restore changed original text:\n%s", got)
+			}
+
+			apply(gateway)
+			base := read(t, path)
+			const addition = "[windows]\nsandbox = 'elevated'\n"
+			mustWrite(t, path, base+"\n"+addition)
+			apply(gateway + "/new")
+			if err := store.restore(home, dir); err != nil {
+				t.Fatal(err)
+			}
+			want, err := parseSettings([]byte(original + "\n" + addition))
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := parseSettings([]byte(read(t, path)))
+			if err != nil || !sameTOMLValue(got, want) {
+				t.Fatalf("restore lost an original or added setting: got %v, want %v, err %v", got, want, err)
+			}
+		})
 	}
 }
 
