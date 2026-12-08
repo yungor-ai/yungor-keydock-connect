@@ -380,6 +380,7 @@ func (ui *nativeWindow) exportDiagnostics() {
 		LpstrFile:    &filename[0],
 		NMaxFile:     uint32(len(filename)),
 		LpstrTitle:   windows.StringToUTF16Ptr(exportDiagnosticsLabel),
+		LpstrDefExt:  windows.StringToUTF16Ptr("json"),
 		Flags:        win.OFN_EXPLORER | win.OFN_HIDEREADONLY | win.OFN_NOCHANGEDIR | win.OFN_OVERWRITEPROMPT | win.OFN_PATHMUSTEXIST,
 	}
 	dlg.LStructSize = uint32(unsafe.Sizeof(dlg))
@@ -393,7 +394,7 @@ func (ui *nativeWindow) exportDiagnostics() {
 		return
 	}
 	path := windows.UTF16ToString(filename[:])
-	ui.runAction(ui.message, "正在保存诊断日志…", "诊断日志已保存，可发送给管理员。", func(context.Context) error {
+	ui.runAction(ui.message, "正在保存诊断日志…", "诊断日志已保存到 "+path, func(context.Context) error {
 		if err := ui.controller.ExportDiagnostics(path); err != nil {
 			return errors.New("无法保存诊断日志，请选择可写入的位置后重试")
 		}

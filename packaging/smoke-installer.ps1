@@ -208,7 +208,7 @@ try {
     Add-Type -Path 'packaging/testdata/NativeWindowProbe.cs' -ReferencedAssemblies @('System.dll','System.Drawing.dll','System.Windows.Forms.dll')
     Trace-Smoke 'Starting installed native application'
     $nativeStderr = Join-Path $testRoot 'native.stderr'
-    $process = Start-Process $exe -PassThru -RedirectStandardError $nativeStderr
+    $process = Start-Process $exe -WorkingDirectory $testRoot -PassThru -RedirectStandardError $nativeStderr
     $exitHandle = [KeyDockWindowProbe]::WatchExit($process.Id)
     Trace-Smoke "Started native PID $($process.Id)"
     $handle = Wait-For 'native Win32 setup window' {
@@ -289,25 +289,33 @@ try {
     [KeyDockWindowProbe]::Capture($handle,(Join-Path $shots '02-device-key-error.png'),'设备接入')
     $credentialError = [KeyDockWindowProbe]::Child($handle,'label-prefix','服务拒绝了当前密钥（HTTP 401）。请核对服务器地址')
     [KeyDockWindowProbe]::AssertControlInViewport($handle,$credentialError,'设备密钥错误提示')
-    $diagnosticsPath = Join-Path $testRoot 'connection-diagnostics.json'
+    $diagnosticsSaveStart = [DateTime]::UtcNow.AddSeconds(-2)
     Invoke-MoreAction $handle '导出诊断日志'
     $saveDialog = Wait-For 'native diagnostics save dialog' {
         $h = [KeyDockWindowProbe]::Window($process.Id,'#32770','导出诊断日志')
         if ($h -ne [IntPtr]::Zero -and [KeyDockWindowProbe]::IsWindowVisible($h)) { $h }
     }
-    $null = Wait-For 'diagnostics filename field' { [KeyDockWindowProbe]::SetDiagnosticFileName($saveDialog,$diagnosticsPath) }
+    $expectedName = Wait-For 'default diagnostics filename' { [KeyDockWindowProbe]::DiagnosticFileName($saveDialog) }
+    $expectedName = [IO.Path]::ChangeExtension($expectedName, 'json')
+    $savedNotice = '诊断日志已保存到 '
     try {
         Trace-Smoke ([KeyDockWindowProbe]::AcceptFileDialog($handle,$saveDialog))
         $null = Wait-For 'closed diagnostics save dialog' { -not [KeyDockWindowProbe]::IsWindowVisible($saveDialog) }
-        $null = Wait-For 'diagnostic file and restored controls' {
-            (Test-Path -LiteralPath $diagnosticsPath) -and [KeyDockWindowProbe]::Child($handle,'button','连接并测试') -ne [IntPtr]::Zero
+        $diagnosticsPath = Wait-For 'saved diagnostics path and restored controls' {
+            $saved = [KeyDockWindowProbe]::Child($handle,'label-prefix',$savedNotice)
+            if ($saved -ne [IntPtr]::Zero -and [KeyDockWindowProbe]::Child($handle,'button','连接并测试') -ne [IntPtr]::Zero) {
+                [KeyDockWindowProbe]::Text($saved).Substring($savedNotice.Length)
+            }
         }
     } catch {
         Trace-Smoke ([KeyDockWindowProbe]::VisibleDialogs($process.Id))
         $saveFailed = [KeyDockWindowProbe]::Child($handle,'label-prefix','无法保存诊断日志') -ne [IntPtr]::Zero
-        $saveReported = [KeyDockWindowProbe]::Child($handle,'label-prefix','诊断日志已保存') -ne [IntPtr]::Zero
-        Trace-Smoke "Diagnostic export evidence: expected file exists=$(Test-Path -LiteralPath $diagnosticsPath), save failed=$saveFailed, save reported=$saveReported"
+        Trace-Smoke "Diagnostic export failed in the application=$saveFailed"
         throw
+    }
+    if (-not [IO.Path]::IsPathRooted($diagnosticsPath) -or [IO.Path]::GetFileName($diagnosticsPath) -ne $expectedName -or
+        -not (Test-Path -LiteralPath $diagnosticsPath -PathType Leaf) -or (Get-Item -LiteralPath $diagnosticsPath).LastWriteTimeUtc -lt $diagnosticsSaveStart) {
+        throw 'The diagnostics notice did not point to the newly exported file.'
     }
     $diagnosticJSON = Get-Content -Raw -Encoding UTF8 -LiteralPath $diagnosticsPath
     $diagnostics = $diagnosticJSON | ConvertFrom-Json
