@@ -26,7 +26,9 @@ public static class KeyDockWindowProbe {
     [DllImport("user32.dll")] private static extern bool GetClientRect(IntPtr window,out Rect value);
     [DllImport("user32.dll")] private static extern IntPtr GetDC(IntPtr window);
     [DllImport("user32.dll")] private static extern int ReleaseDC(IntPtr window,IntPtr dc);
+    [DllImport("gdi32.dll",CharSet=CharSet.Unicode)] private static extern IntPtr CreateFont(int height,int width,int escapement,int orientation,int weight,uint italic,uint underline,uint strikeOut,uint charSet,uint outputPrecision,uint clipPrecision,uint quality,uint pitchAndFamily,string face);
     [DllImport("gdi32.dll")] private static extern IntPtr SelectObject(IntPtr dc,IntPtr obj);
+    [DllImport("gdi32.dll")] private static extern bool DeleteObject(IntPtr obj);
     [DllImport("gdi32.dll",CharSet=CharSet.Unicode)] private static extern bool GetTextExtentPoint32(IntPtr dc,string text,int length,out Size size);
     [DllImport("user32.dll")] private static extern bool ClientToScreen(IntPtr window,ref Point pt);
     [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
@@ -202,24 +204,27 @@ public static class KeyDockWindowProbe {
         var label=Child(window,"label",text);
         Rect client;
         if(label==IntPtr.Zero || !GetClientRect(label,out client))throw new Exception("Missing visible label: "+text);
-        // Measure with the existing STATIC control's font and DPI.
-        IntPtr font;
-        if(Send(label,0x0031,IntPtr.Zero,IntPtr.Zero,TimedFlags,750,out font)==IntPtr.Zero)
-            throw new Exception("Could not read the native label font: "+text);
+        // Match the regular 10-point UI font and Walk's pixel rounding. The
+        // app's HFONT belongs to another process and cannot be selected here.
+        var dpi=(int)GetDpiForWindow(label);
+        if(dpi<=0)throw new Exception("Could not read the native label DPI: "+text);
         var dc=GetDC(label);
         if(dc==IntPtr.Zero)throw new Exception("Could not open the native label drawing context: "+text);
+        var font=IntPtr.Zero;
         var previousFont=IntPtr.Zero;
         try{
-            if(font!=IntPtr.Zero){
-                previousFont=SelectObject(dc,font);
-                if(previousFont==IntPtr.Zero)throw new Exception("Could not select the native label font: "+text);
-            }
+            font=CreateFont(-(10*dpi+36)/72,0,0,0,400,0,0,0,
+                charSet:1,outputPrecision:4,clipPrecision:0,quality:5,pitchAndFamily:34,face:"Microsoft YaHei UI");
+            if(font==IntPtr.Zero)throw new Exception("Could not create the UI measurement font: "+text);
+            previousFont=SelectObject(dc,font);
+            if(previousFont==IntPtr.Zero)throw new Exception("Could not select the UI measurement font: "+text);
             Size extent;
             if(!GetTextExtentPoint32(dc,text,text.Length,out extent))throw new Exception("Could not measure the native label: "+text);
             int available=client.right-client.left;
             if(available+2<extent.Width)throw new Exception(String.Format("Label is clipped ({0}px available, {1}px needed): {2}",available,extent.Width,text));
         } finally {
             if(previousFont!=IntPtr.Zero)SelectObject(dc,previousFont);
+            if(font!=IntPtr.Zero)DeleteObject(font);
             ReleaseDC(label,dc);
         }
     }
