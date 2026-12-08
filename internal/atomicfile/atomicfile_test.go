@@ -3,11 +3,17 @@ package atomicfile
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"testing"
 )
 
 func TestWriteReplacesAtomicallyWithPermissions(t *testing.T) {
+	permissionMask := os.FileMode(0777)
+	if runtime.GOOS == "windows" {
+		// Chmod only uses the owner-write bit to control the read-only attribute.
+		permissionMask = 0200
+	}
 	dir := t.TempDir()
 	path := filepath.Join(dir, "nested", "state.bin")
 	if err := Write(path, []byte("first"), 0600); err != nil {
@@ -18,8 +24,11 @@ func TestWriteReplacesAtomicallyWithPermissions(t *testing.T) {
 		t.Fatalf("read back %q, %v", data, err)
 	}
 	info, err := os.Stat(path)
-	if err != nil || info.Mode().Perm() != 0600 {
-		t.Fatalf("permissions: %v, %v", info.Mode().Perm(), err)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := info.Mode().Perm()&permissionMask, 0600&permissionMask; got != want {
+		t.Fatalf("permissions: got %04o, want %04o", got, want)
 	}
 	// A replacement keeps the same name for other readers of the path.
 	if err := Write(path, []byte("second"), 0640); err != nil {
@@ -28,8 +37,12 @@ func TestWriteReplacesAtomicallyWithPermissions(t *testing.T) {
 	if data, err = os.ReadFile(path); err != nil || string(data) != "second" {
 		t.Fatalf("replacement read back %q, %v", data, err)
 	}
-	if info, err = os.Stat(path); err != nil || info.Mode().Perm() != 0640 {
-		t.Fatalf("replacement permissions: %v, %v", info.Mode().Perm(), err)
+	info, err = os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := info.Mode().Perm()&permissionMask, 0640&permissionMask; got != want {
+		t.Fatalf("replacement permissions: got %04o, want %04o", got, want)
 	}
 	entries, err := os.ReadDir(filepath.Dir(path))
 	if err != nil || len(entries) != 1 || entries[0].Name() != "state.bin" {
