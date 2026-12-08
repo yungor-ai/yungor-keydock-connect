@@ -12,6 +12,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/yungor-ai/yungor-keydock-connect/internal/diagnostics"
 )
 
 func TestWindowsProxyCoreLifecycle(t *testing.T) {
@@ -131,6 +133,8 @@ func TestWindowsProbeUsesSubscriptionWithoutChangingWindowsSettings(t *testing.T
 	defer endpoint.Close()
 	cfg := endpoint.Client().Transport.(*http.Transport).TLSClientConfig
 	m := New(t.TempDir(), core)
+	log := diagnostics.New(m.stateDir)
+	m.SetDiagnostics(log)
 	orig, err := currentSettings()
 	if err != nil {
 		t.Fatal(err)
@@ -158,8 +162,28 @@ func TestWindowsProbeUsesSubscriptionWithoutChangingWindowsSettings(t *testing.T
 	check := func(ctx context.Context) error {
 		return m.testConnection(ctx, endpoint.URL+"/sub", endpoint.URL+"/check", cfg)
 	}
-	if err := check(context.Background()); err != nil {
-		t.Fatal(err)
+	// The loopback peer can accept TCP before it can complete the SS2022 exchange.
+	// Wait for an encrypted HTTPS round trip before testing the failure cases.
+	readyCtx, stopReadiness := context.WithTimeout(context.Background(), 8*time.Second)
+	var healthyAttempts int32
+	var healthyErr error
+	for {
+		healthyAttempts++
+		healthyErr = check(readyCtx)
+		if healthyErr == nil || healthyAttempts == 4 || readyCtx.Err() != nil {
+			break
+		}
+		time.Sleep(150 * time.Millisecond)
+	}
+	stopReadiness()
+	if healthyErr != nil {
+		report := filepath.Join(m.stateDir, "probe-report.json")
+		if log.Export(report, diagnostics.State{}) == nil {
+			if data, err := os.ReadFile(report); err == nil {
+				t.Logf("Probe diagnostics: %s", data)
+			}
+		}
+		t.Fatal(healthyErr)
 	}
 	allow.Store(false)
 	if err := check(context.Background()); err == nil {
@@ -175,7 +199,7 @@ func TestWindowsProbeUsesSubscriptionWithoutChangingWindowsSettings(t *testing.T
 	if err := check(ctx); err == nil {
 		t.Error("cancelled probe succeeded")
 	}
-	if downloads.Load() != 3 || checks.Load() != 1 {
+	if downloads.Load() != healthyAttempts+2 || checks.Load() != 1 {
 		t.Errorf("downloads %d, probes %d", downloads.Load(), checks.Load())
 	}
 	if now, err := currentSettings(); err != nil || now != prior || !m.Active() {
