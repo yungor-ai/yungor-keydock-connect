@@ -237,6 +237,11 @@ func (ui *nativeWindow) build(icon *walk.Icon) error {
 	if err != nil {
 		return err
 	}
+	// Declarative visibility can see only the hidden parent during creation.
+	// Set the native child styles before showing the main window.
+	for _, control := range []walk.Widget{ui.checkDetails, ui.message, ui.codexFolderNotice} {
+		ui.setControlVisible(control, false)
+	}
 	ui.modelChoices.CurrentIndexChanged().Attach(ui.enableModelControls)
 	// An empty native toolbar otherwise covers the header in some print captures.
 	toolbar := ui.window.ToolBar()
