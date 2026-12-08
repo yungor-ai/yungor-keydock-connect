@@ -3,13 +3,14 @@ package proxy
 import (
 	"encoding/json"
 	"errors"
-	"github.com/yungor-ai/yungor-keydock-connect/internal/codex"
 	"os"
 	"path/filepath"
 	"runtime"
 	"time"
 	"unsafe"
 
+	"github.com/yungor-ai/yungor-keydock-connect/internal/atomicfile"
+	"github.com/yungor-ai/yungor-keydock-connect/internal/codex"
 	"golang.org/x/sys/windows"
 )
 
@@ -90,25 +91,7 @@ func (m *Manager) record(j ownership) error {
 	if err != nil {
 		return err
 	}
-	if err = os.MkdirAll(m.stateDir, 0700); err != nil {
-		return err
-	}
-	f, err := os.CreateTemp(m.stateDir, ".proxy-restore-*")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(f.Name())
-	if _, err = f.Write(data); err == nil {
-		err = f.Sync()
-	}
-	closed := f.Close()
-	if err != nil {
-		return err
-	}
-	if closed != nil {
-		return closed
-	}
-	return os.Rename(f.Name(), m.journalPath())
+	return atomicfile.Write(m.journalPath(), data, 0600)
 }
 func (m *Manager) Recover() error {
 	m.mu.Lock()

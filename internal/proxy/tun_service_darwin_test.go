@@ -60,9 +60,12 @@ func TestDarwinTUNLeaseStopsOnDisconnect(t *testing.T) {
 			done := make(chan error, 1)
 			go func() {
 				defer server.Close()
-				err := serveDarwinTUNLease(ctx, server, func(lifetime context.Context, body []byte, ready func() error) error {
+				err := serveDarwinTUNLease(ctx, server, func(lifetime context.Context, body []byte, serverURL string, ready func() error) error {
 					if string(body) != "subscription fixture" {
 						return errors.New("wrong request body")
+					}
+					if serverURL != "https://keydock.example.com/" {
+						return errors.New("wrong enrolled server URL")
 					}
 					if err := ready(); err != nil {
 						return err
@@ -75,6 +78,9 @@ func TestDarwinTUNLeaseStopsOnDisconnect(t *testing.T) {
 			}()
 			if err := readTUNReply(client); err != nil {
 				t.Fatalf("service acceptance: %v", err)
+			}
+			if err := writeTUNFrame(client, []byte("https://keydock.example.com/")); err != nil {
+				t.Fatal(err)
 			}
 			if err := writeTUNFrame(client, []byte("subscription fixture")); err != nil {
 				t.Fatal(err)
@@ -110,10 +116,13 @@ func TestDarwinTUNRejectsExitBeforeReady(t *testing.T) {
 	_ = client.SetDeadline(time.Now().Add(3 * time.Second))
 	go func() {
 		defer server.Close()
-		err := serveDarwinTUNLease(t.Context(), server, func(context.Context, []byte, func() error) error { return nil })
+		err := serveDarwinTUNLease(t.Context(), server, func(context.Context, []byte, string, func() error) error { return nil })
 		finishDarwinTUNLease(server, err)
 	}()
 	if err := readTUNReply(client); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeTUNFrame(client, nil); err != nil {
 		t.Fatal(err)
 	}
 	if err := writeTUNFrame(client, []byte("subscription fixture")); err != nil {

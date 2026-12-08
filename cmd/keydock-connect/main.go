@@ -18,6 +18,7 @@ import (
 	"github.com/yungor-ai/yungor-keydock-connect/internal/diagnostics"
 	"github.com/yungor-ai/yungor-keydock-connect/internal/imagemcp"
 	"github.com/yungor-ai/yungor-keydock-connect/internal/proxy"
+	"github.com/yungor-ai/yungor-keydock-connect/internal/selfupdate"
 )
 
 func main() {
@@ -138,6 +139,8 @@ func run(args []string) error {
 		return err
 	}
 	mgr.EnrolledServer = controller.ServerURL
+	// Update traffic reuses an active local proxy so it never bypasses the system proxy.
+	selfupdate.ProxyAddress = controller.ProxyAddress
 	err = runWindow(stateDir, controller)
 	if err != nil {
 		log.Record("app.window", "failed", 0, err, 0)

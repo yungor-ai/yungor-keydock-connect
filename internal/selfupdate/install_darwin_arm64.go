@@ -171,10 +171,36 @@ func (update *MacInstall) verifyBundle(ctx context.Context, bundle string) error
 	return update.checkSignature(ctx, bundle)
 }
 
+// retryDetach retries a busy detach with a short backoff before forcing it.
+// Spotlight (mds) can hold a freshly attached volume for a moment, and a
+// lingering mount must never surface as a failed update.
+func retryDetach(detach func(force bool) error) error {
+	var err error
+	for attempt := 0; attempt < 3; attempt++ {
+		if attempt > 0 {
+			time.Sleep(time.Duration(attempt) * 250 * time.Millisecond)
+		}
+		if err = detach(false); err == nil {
+			return nil
+		}
+	}
+	first := err
+	if err = detach(true); err == nil {
+		return nil
+	}
+	return errors.Join(first, err)
+}
+
 func detachImage(mount string) error {
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	return exec.CommandContext(ctx, "/usr/bin/hdiutil", "detach", mount).Run()
+	return retryDetach(func(force bool) error {
+		args := []string{"detach", mount}
+		if force {
+			args = append(args, "-force")
+		}
+		return exec.CommandContext(ctx, "/usr/bin/hdiutil", args...).Run()
+	})
 }
 
 // Discard removes staging files. After a successful swap these are the old app.

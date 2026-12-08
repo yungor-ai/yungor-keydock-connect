@@ -74,7 +74,7 @@ func TestDarwinTUNSystemDNSLifecycle(t *testing.T) {
 				probeErr = err
 				cancel()
 				return nil
-			})
+			}, "")
 			if probeErr != nil {
 				t.Fatal(probeErr)
 			}

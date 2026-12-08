@@ -17,6 +17,7 @@ import (
 	"time"
 
 	keydockconnect "github.com/yungor-ai/yungor-keydock-connect"
+	"github.com/yungor-ai/yungor-keydock-connect/internal/atomicfile"
 )
 
 const (
@@ -142,20 +143,7 @@ func (l *Log) Export(path string, state State) error {
 }
 
 func write(path string, data []byte) error {
-	f, err := os.CreateTemp(filepath.Dir(path), ".keydock-diagnostics-*")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(f.Name())
-	_, err = f.Write(data)
-	closeErr := f.Close()
-	if err != nil {
-		return err
-	}
-	if closeErr != nil {
-		return closeErr
-	}
-	return os.Rename(f.Name(), path)
+	return atomicfile.Write(path, data, 0600)
 }
 
 func validStage(value string) bool {

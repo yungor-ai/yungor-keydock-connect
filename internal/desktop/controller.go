@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/yungor-ai/yungor-keydock-connect/internal/atomicfile"
 	"github.com/yungor-ai/yungor-keydock-connect/internal/codex"
 	"github.com/yungor-ai/yungor-keydock-connect/internal/connect"
 	"github.com/yungor-ai/yungor-keydock-connect/internal/diagnostics"
@@ -36,6 +37,7 @@ type Backend struct {
 	Restore            func(home, stateDir string) error
 	Configured         func(home, stateDir string) bool
 	MatchingModel      func(home, stateDir, base, key string) (string, error)
+	State              func(home, stateDir, base, key string) (model string, configured bool, err error)
 	Protect, Unprotect func([]byte) ([]byte, error)
 	Fetch              func(context.Context, string, string) (connect.DeviceConfig, error)
 	TestModel          func(context.Context, connect.Profile) error
@@ -46,7 +48,7 @@ func SystemBackend(stateDir string) Backend {
 	client := connect.Client{}
 	return Backend{
 		Apply: codex.Apply, SetModel: codex.SetModel, Restore: codex.Restore,
-		Configured: codex.Configured, MatchingModel: codex.MatchingModel,
+		Configured: codex.Configured, MatchingModel: codex.MatchingModel, State: codex.State,
 		Protect:   func(data []byte) ([]byte, error) { return codex.ProtectForState(stateDir, data) },
 		Unprotect: func(data []byte) ([]byte, error) { return codex.UnprotectForState(stateDir, data) },
 		Fetch:     client.Fetch, TestModel: client.TestModel, ListModels: client.ListModels,
@@ -143,9 +145,18 @@ func (c *Controller) State() State {
 	p, checkedAt, refreshFailed := c.device, c.checkedAt, c.refreshFailed
 	catalog, listErr, modelEnrollment := slices.Clone(c.modelCatalog), c.modelCatalogError, c.modelEnrollment
 	c.mu.RUnlock()
+	// One backend read replaces the separate MatchingModel and Configured
+	// passes, so the credential state and config.toml are resolved once.
 	var model string
-	if p.Key != "" {
-		model, _ = c.ops.MatchingModel(c.home, c.stateDir, p.BaseURL, p.Key)
+	var restorable bool
+	switch {
+	case c.ops.State != nil:
+		model, restorable, _ = c.ops.State(c.home, c.stateDir, p.BaseURL, p.Key)
+	default:
+		if p.Key != "" {
+			model, _ = c.ops.MatchingModel(c.home, c.stateDir, p.BaseURL, p.Key)
+		}
+		restorable = c.ops.Configured(c.home, c.stateDir)
 	}
 	displayModel := model
 	if displayModel == "" {
@@ -155,7 +166,7 @@ func (c *Controller) State() State {
 	return State{ServerURL: p.ServerURL, Device: p.DeviceName, Model: displayModel, Base: p.BaseURL, Paired: p.DeviceKey != "" && p.ServerURL != "",
 		Configured: model != "", AssignedModel: p.Model, ModelOptions: modelChoices(p.Model, model, catalog),
 		ModelOptionsError: listErr, ModelEnrollment: modelEnrollment,
-		Restorable: c.ops.Configured(c.home, c.stateDir), Proxy: mode != "", Subscription: p.SubscriptionURL != "",
+		Restorable: restorable, Proxy: mode != "", Subscription: p.SubscriptionURL != "",
 		ProxyMode: mode, ProxyAddress: c.ProxyAddress(), SubscriptionCheckedAt: checkedAt, SubscriptionUpdatedAt: p.SubscriptionUpdatedAt, SubscriptionRefreshFailed: refreshFailed}
 }
 
@@ -192,29 +203,10 @@ func (c *Controller) saveEnrollment(p enrollment) error {
 	if err != nil {
 		return errors.New("无法加密设备资料")
 	}
-	if err = writePrivate(c.devicePath(), ciphertext); err != nil {
+	if err = atomicfile.Write(c.devicePath(), ciphertext, 0600); err != nil {
 		return errors.New("无法保存本机设备资料")
 	}
 	return nil
-}
-
-func writePrivate(path string, data []byte) error {
-	f, err := os.CreateTemp(filepath.Dir(path), ".keydock-*")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(f.Name())
-	if _, err = f.Write(data); err == nil {
-		err = f.Sync()
-	}
-	closeErr := f.Close()
-	if err != nil {
-		return err
-	}
-	if closeErr != nil {
-		return closeErr
-	}
-	return os.Rename(f.Name(), path)
 }
 
 var errBusy = errors.New("接入助手正在处理其他操作，请稍后重试")

@@ -17,6 +17,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	keydockconnect "github.com/yungor-ai/yungor-keydock-connect"
@@ -27,11 +28,23 @@ const (
 	maxInstallerBytes = 200 << 20
 	releasesByTag     = "https://api.github.com/repos/yungor-ai/yungor-keydock-connect/releases/tags/v"
 	releaseAssets     = "https://github.com/yungor-ai/yungor-keydock-connect/releases/download/v"
+	githubAPIHost     = "api.github.com"
 )
+
+// Version is a linked build variable, so the agent identity resolves at start.
+var userAgent = "keydock-connect/" + keydockconnect.Version()
 
 var (
 	stableVersion = regexp.MustCompile(`^(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})$`)
 	updateHTTP    = &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	// ProxyAddress optionally reports the loopback listener of an active
+	// KeyDock local or system proxy, so update traffic follows the same
+	// network path as KeyDock requests.
+	ProxyAddress func() string
+
+	updateProxyMu   sync.Mutex
+	updateProxyAddr string
+	updateProxyHTTP *http.Client
 )
 
 type platform struct {
@@ -61,7 +74,7 @@ func SoftwareURL(server string) (string, error) {
 
 // Check returns nil when the server has no newer installable release.
 func Check(ctx context.Context, server string) (*Release, error) {
-	return check(ctx, updateHTTP, server, keydockconnect.Version(), platforms[runtime.GOOS+"/"+runtime.GOARCH])
+	return check(ctx, updateClient(), server, keydockconnect.Version(), platforms[runtime.GOOS+"/"+runtime.GOARCH])
 }
 
 func check(ctx context.Context, client *http.Client, server, installed string, target platform) (*Release, error) {
@@ -132,7 +145,7 @@ func (release *Release) Verify(installer io.Reader) bool {
 // Download verifies the release against the publisher before fetching the
 // installer from KeyDock. The caller owns the returned file's private directory.
 func Download(ctx context.Context, release *Release) (string, error) {
-	return download(ctx, updateHTTP, release)
+	return download(ctx, updateClient(), release)
 }
 
 func download(ctx context.Context, client *http.Client, release *Release) (string, error) {
@@ -229,7 +242,39 @@ func get(ctx context.Context, client *http.Client, address string) (*http.Respon
 	if err != nil {
 		return nil, err
 	}
+	// GitHub rejects unattributed API traffic; both hosts benefit from identity.
+	request.Header.Set("User-Agent", userAgent)
+	if u, err := url.Parse(address); err == nil && u.Host == githubAPIHost {
+		request.Header.Set("Accept", "application/vnd.github+json")
+	}
 	return client.Do(request)
+}
+
+// updateClient returns the HTTP client for update traffic. When the desktop
+// proxy is active, requests reuse its loopback listener instead of relying on
+// environment variables, which a system proxy session does not publish.
+func updateClient() *http.Client {
+	var address string
+	if ProxyAddress != nil {
+		address = ProxyAddress()
+	}
+	updateProxyMu.Lock()
+	defer updateProxyMu.Unlock()
+	if address != updateProxyAddr {
+		updateProxyAddr = address
+		updateProxyHTTP = nil
+		if address != "" {
+			proxyURL := &url.URL{Scheme: "http", Host: address}
+			updateProxyHTTP = &http.Client{
+				Transport:     &http.Transport{Proxy: func(*http.Request) (*url.URL, error) { return proxyURL, nil }},
+				CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+			}
+		}
+	}
+	if updateProxyHTTP != nil {
+		return updateProxyHTTP
+	}
+	return updateHTTP
 }
 
 func decodeJSON(body io.Reader, output any, limit int64) bool {

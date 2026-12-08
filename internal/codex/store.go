@@ -13,6 +13,8 @@ import (
 	"strings"
 
 	"github.com/pelletier/go-toml/v2"
+
+	"github.com/yungor-ai/yungor-keydock-connect/internal/atomicfile"
 )
 
 var conflict = errors.New("Codex 配置已被其他程序或用户修改，已保留当前配置及备份")
@@ -49,25 +51,7 @@ func readSnapshot(path string) (snapshot, error) {
 }
 
 func writeAtomic(path string, data []byte, mode fs.FileMode) error {
-	f, err := os.CreateTemp(filepath.Dir(path), ".keydock-*")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(f.Name())
-	if err = f.Chmod(mode); err == nil {
-		_, err = f.Write(data)
-	}
-	if err == nil {
-		err = f.Sync()
-	}
-	closeErr := f.Close()
-	if err != nil {
-		return err
-	}
-	if closeErr != nil {
-		return closeErr
-	}
-	return replace(f.Name(), path)
+	return atomicfile.Write(path, data, mode)
 }
 
 type revision struct {
@@ -117,8 +101,27 @@ func system(stateDir string) storage {
 	return storage{
 		seal:       func(data []byte) ([]byte, error) { return ProtectForState(stateDir, data) },
 		open:       func(data []byte) ([]byte, error) { return UnprotectForState(stateDir, data) },
-		executable: os.Executable,
+		executable: resolvedExecutable,
 	}
+}
+
+// resolvedExecutable canonicalizes the launcher path so starting the helper
+// through a symlink still matches the recorded command of a configured revision.
+func resolvedExecutable() (string, error) {
+	path, err := os.Executable()
+	if err != nil {
+		return "", err
+	}
+	return canonicalPath(path), nil
+}
+
+// canonicalPath resolves symlinked launchers; an unresolvable path (for
+// example a deleted file behind a running process) is returned unchanged.
+func canonicalPath(path string) string {
+	if resolved, err := filepath.EvalSymlinks(path); err == nil {
+		return resolved
+	}
+	return path
 }
 
 const stateName = "codex-state.bin"
@@ -475,4 +478,68 @@ func (store storage) matchingModel(home, dir, base, key string) (string, error) 
 		return nil
 	})
 	return model, err
+}
+
+// State reads the live model and the provider selection in one locked pass, so
+// a status query decrypts the credential state and parses config.toml once.
+// The returned selection is independent of the model lookup result, matching
+// the standalone Configured check.
+func State(home, stateDir, baseURL, key string) (model string, configured bool, err error) {
+	return system(stateDir).state(home, stateDir, baseURL, key)
+}
+
+func (store storage) state(home, dir, base, key string) (string, bool, error) {
+	home, err := resolveHome(home)
+	if err != nil {
+		return "", false, err
+	}
+	// Status checks on a fresh install must not create state files.
+	if _, err := os.Stat(filepath.Join(dir, stateName)); err != nil {
+		return "", false, profileMismatch
+	}
+	var model string
+	var selected bool
+	err = underLock(dir, func() error {
+		s, err := store.load(dir, home)
+		if err != nil {
+			return err
+		}
+		cfg, err := readSnapshot(filepath.Join(home, "config.toml"))
+		if err != nil {
+			return err
+		}
+		var values struct {
+			Provider string `toml:"model_provider"`
+		}
+		if err := toml.Unmarshal(bytes.TrimPrefix(cfg.Data, []byte{0xef, 0xbb, 0xbf}), &values); err != nil {
+			return err
+		}
+		selected = values.Provider == providerID
+		if key == "" {
+			return profileMismatch
+		}
+		executable, err := store.executable()
+		if err != nil {
+			return err
+		}
+		if !s.matchesProfile(base, key, executable) {
+			return profileMismatch
+		}
+		live, err := s.managedSettings(cfg)
+		if err != nil {
+			return err
+		}
+		value, _ := live["model"].(string)
+		if !validValue(value) {
+			return invalidModel
+		}
+		model = value
+		return nil
+	})
+	if err != nil {
+		// The provider selection stays meaningful when only the model lookup
+		// failed (profile or model value errors), matching Configured alone.
+		return "", selected, err
+	}
+	return model, selected, nil
 }

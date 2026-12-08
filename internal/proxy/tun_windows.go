@@ -259,7 +259,12 @@ func (p *child) requestTUNShutdown() {
 	if ok, _, _ := attachConsole.Call(uintptr(p.cmd.Process.Pid)); ok == 0 {
 		return
 	}
-	defer freeConsole.Call()
+	defer func() {
+		freeConsole.Call()
+		// The ignore-CTRL+C flag outlives the detached console; restore default
+		// handling so a later console session keeps responding to Ctrl+C.
+		setConsoleHandler.Call(0, 0)
+	}()
 	var processes [2]uint32
 	n, _, _ := consoleProcesses.Call(uintptr(unsafe.Pointer(&processes[0])), uintptr(len(processes)))
 	pid, self := uint32(p.cmd.Process.Pid), uint32(os.Getpid())

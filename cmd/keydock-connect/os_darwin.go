@@ -71,6 +71,15 @@ type macWindow struct {
 	actions        sync.WaitGroup
 	stateUpdate    sync.Mutex
 	update         macUpdate
+	closeOnce      sync.Once
+	closeErr       error
+}
+
+// closeController shuts the proxy down exactly once. The quit path and the
+// window teardown both reach it, and the recorded shutdown must not repeat.
+func (current *macWindow) closeController() error {
+	current.closeOnce.Do(func() { current.closeErr = current.controller.Close() })
+	return current.closeErr
 }
 
 // Cocoa calls the exported functions on its main thread. Workers only publish
@@ -85,7 +94,7 @@ func runWindow(_ string, controller *desktop.Controller) error {
 	kdMacResumeActions()
 	go controller.RefreshSubscriptions(ctx, func() { current.publishState(false) })
 	C.kdRunWindow()
-	return controller.Close()
+	return current.closeController()
 }
 
 func (current *macWindow) publishState(initial bool) desktop.State {
@@ -340,7 +349,7 @@ func kdMacQuit(applyUpdate C.int) {
 	go func() {
 		current.actions.Wait()
 		prepared := current.update.takeInstall()
-		err := current.controller.Close()
+		err := current.closeController()
 		if err == nil && applyUpdate != 0 {
 			if prepared == nil {
 				err = errors.New("更新尚未准备完成，请重新检查更新。")

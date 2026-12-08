@@ -537,3 +537,25 @@ func TestQuitCancelsPendingProxySwitch(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// A combined single-pass backend read must yield the same state as the
+// separate MatchingModel and Configured calls it replaces.
+func TestStateUsesTheCombinedBackendRead(t *testing.T) {
+	c, _ := deviceTest(t)
+	if err := c.Connect(t.Context(), address, enrollmentKey, nil); err != nil {
+		t.Fatal(err)
+	}
+	fallback := c.State()
+	combinedCalls := 0
+	c.ops.State = func(_, _, base, key string) (string, bool, error) {
+		combinedCalls++
+		if key != assigned.Key {
+			return "", false, errors.New("没有匹配的本机配置")
+		}
+		return fallback.Model, fallback.Restorable, nil
+	}
+	combined := c.State()
+	if combinedCalls == 0 || !reflect.DeepEqual(combined, fallback) {
+		t.Fatalf("combined read diverged after %d call(s):\n%+v\nvs\n%+v", combinedCalls, combined, fallback)
+	}
+}

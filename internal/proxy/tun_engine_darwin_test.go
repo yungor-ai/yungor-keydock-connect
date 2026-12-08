@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -26,7 +27,7 @@ mixed-port: 7890
 external-controller: 0.0.0.0:9999
 allow-lan: true
 `)
-	config, err := buildDarwinTUNProfile(subscription)
+	config, err := buildDarwinTUNProfile(subscription, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -53,10 +54,82 @@ allow-lan: true
 	}
 }
 
+// The exit IPv4 check resolves the enrolled KeyDock server itself; a Fake-IP
+// answer here would always disagree with the actual exit address.
+func TestDarwinTUNProfileExcludesEnrolledServerFromFakeIP(t *testing.T) {
+	for _, tc := range []struct {
+		name, serverURL, host string
+		want                  bool
+	}{
+		{"enrolled hostname", "https://keydock.example.com/edge/", "keydock.example.com", true},
+		{"enrolled apex with port", "https://keydock.example.com:8443", "keydock.example.com", true},
+		{"literal server address", "https://192.0.2.10/", "192.0.2.10", false},
+		{"no enrolled server", "", "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			config, err := buildDarwinTUNProfile([]byte(fixture), tc.serverURL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var profile struct {
+				DNS struct {
+					FakeIPFilter []string `yaml:"fake-ip-filter"`
+				} `yaml:"dns"`
+			}
+			if err := yaml.Unmarshal(config, &profile); err != nil {
+				t.Fatal(err)
+			}
+			contained := slices.Contains(profile.DNS.FakeIPFilter, tc.host)
+			if contained != tc.want {
+				t.Errorf("fake-ip-filter %v contains %q: %v, want %v", profile.DNS.FakeIPFilter, tc.host, contained, tc.want)
+			}
+		})
+	}
+}
+
 func TestDarwinTUNRequiresOnlyIPv4(t *testing.T) {
 	for _, probe := range darwinTUNProbeAddresses {
 		if !probe.Is4() {
 			t.Errorf("startup requires an IPv6 route for %s", probe)
+		}
+	}
+}
+
+// Only directories under the helper's naming scheme and owner are removed, so
+// a foreign file, symlink or differently owned directory survives the sweep.
+func TestDarwinOrphanRuntimeCleanupRespectsPrefixAndOwner(t *testing.T) {
+	dir := t.TempDir()
+	owned := filepath.Join(dir, "keydock-tun-orphan")
+	foreign := filepath.Join(dir, "keydock-tun-foreign")
+	other := filepath.Join(dir, "unrelated")
+	for _, path := range []string{owned, foreign, other} {
+		if err := os.Mkdir(path, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	keep := filepath.Join(dir, "keydock-tun-keep")
+	if err := os.WriteFile(keep, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "keydock-tun-link")
+	if err := os.Symlink(other, link); err != nil {
+		t.Fatal(err)
+	}
+	cleanOrphanDarwinRuntime(dir, ^uint32(0)) // A uid no fixture file carries.
+	for _, path := range []string{owned, foreign, keep, link, other} {
+		if _, err := os.Lstat(path); err != nil {
+			t.Errorf("a directory owned by another uid was removed: %s: %v", path, err)
+		}
+	}
+	cleanOrphanDarwinRuntime(dir, uint32(os.Geteuid()))
+	for _, path := range []string{owned, foreign} {
+		if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("expected %s to be cleaned, got %v", path, err)
+		}
+	}
+	for _, path := range []string{keep, link, other} {
+		if _, err := os.Lstat(path); err != nil {
+			t.Errorf("an entry outside the sweep was removed: %s: %v", path, err)
 		}
 	}
 }
@@ -109,7 +182,7 @@ func TestDarwinTUNProfileAcceptedByMihomo(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	config, err := buildDarwinTUNProfile([]byte(fixture))
+	config, err := buildDarwinTUNProfile([]byte(fixture), "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -174,7 +247,7 @@ func TestDarwinTUNRouteLifecycle(t *testing.T) {
 			}
 		}
 		return nil
-	})
+	}, "")
 	if err != nil {
 		t.Fatal(err)
 	}

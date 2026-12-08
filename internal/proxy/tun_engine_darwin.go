@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -32,18 +33,19 @@ var darwinTUNProbeAddresses = [...]netip.Addr{
 	netip.MustParseAddr("208.67.222.222"),
 }
 
-func buildDarwinTUNProfile(body []byte) ([]byte, error) {
+func buildDarwinTUNProfile(body []byte, serverURL string) ([]byte, error) {
 	tun := makeTUNSettings(darwinTUNDevice)
 	// sing-tun publishes a process-scoped default resolver in SystemConfiguration.
 	// Leave dns-hijack empty so domain-specific VPN resolvers can answer directly.
 	tun.DNSMode = "native"
 	tun.Inet6Address = &[]string{}
-	return buildRoutingProfileWithTUN(body, 0, false, ModeTUN, tun, "")
+	return buildRoutingProfileWithTUN(body, 0, false, ModeTUN, tun, serverURL)
 }
 
 // runDarwinTUN runs inside the launchd helper. The GUI never owns the
-// elevated process, its configuration, or its runtime files.
-func runDarwinTUN(ctx context.Context, corePath string, body []byte, notify func() error) (result error) {
+// elevated process, its configuration, or its runtime files. The enrolled
+// server URL keeps the KeyDock host outside the Fake-IP range.
+func runDarwinTUN(ctx context.Context, corePath string, body []byte, notify func() error, serverURL string) (result error) {
 	if os.Geteuid() != 0 {
 		return errors.New("TUN 需要已获授权的 KeyDock 管理员服务")
 	}
@@ -52,7 +54,7 @@ func runDarwinTUN(ctx context.Context, corePath string, body []byte, notify func
 	if err := checkDarwinTUNStart(startup); err != nil {
 		return err
 	}
-	cfg, err := buildDarwinTUNProfile(body)
+	cfg, err := buildDarwinTUNProfile(body, serverURL)
 	if err != nil {
 		return err
 	}
@@ -119,6 +121,32 @@ func prepareDarwinTUNRuntime(corePath string) (string, string, error) {
 		}
 	}
 	return dir, core, nil
+}
+
+// A daemon killed mid-lease can leave its root-owned runtime directory behind.
+// Only directories matching the helper's naming scheme and owner are removed,
+// before the daemon admits any new lease.
+func cleanOrphanDarwinRuntime(dir string, uid uint32) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if !strings.HasPrefix(name, "keydock-tun-") {
+			continue
+		}
+		info, err := entry.Info()
+		if err != nil || !info.Mode().IsDir() {
+			continue
+		}
+		// os.FileInfo.Sys carries the standard library's stat record.
+		stat, ok := info.Sys().(*syscall.Stat_t)
+		if !ok || stat.Uid != uid {
+			continue
+		}
+		_ = os.RemoveAll(filepath.Join(dir, name))
+	}
 }
 
 func checkDarwinTUNStart(ctx context.Context) error {

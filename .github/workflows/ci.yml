@@ -59,6 +59,11 @@ jobs:
         with:
           go-version-file: go.mod
       - run: go vet ./...
+      - name: Cache packaged core and runtime downloads
+        uses: actions/cache@1bd1e32a3bdc45362d1e726936510720a7c30a57 # v4.2.0
+        with:
+          path: ~/.cache/keydock-connect/downloads
+          key: keydock-connect-downloads-${{ runner.os }}-${{ hashFiles('scripts/package-core.py') }}
       - name: Build and verify macOS arm64 disk image
         run: bash packaging/build-macos.sh
       - name: Test with the bundled Apple Silicon proxy core
@@ -134,6 +139,12 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
+      - run: go vet ./...
+      - name: Cache packaged core and runtime downloads
+        uses: actions/cache@1bd1e32a3bdc45362d1e726936510720a7c30a57 # v4.2.0
+        with:
+          path: ~/.cache/keydock-connect/downloads
+          key: keydock-connect-downloads-${{ runner.os }}-${{ hashFiles('scripts/package-core.py') }}
       - name: Prepare verified proxy core and offline routing data
         run: python scripts/package-core.py dist/app
       - name: Test on the disposable Windows desktop

@@ -15,8 +15,11 @@ const (
 	// Distinct from every supported YAML subscription (a mapping).
 	darwinSystemProxyRequest = "KeyDock-Set-System-Proxy/1"
 	tunReplyLimit            = 4096
-	tunStartLimit            = 30 * time.Second
-	tunStopLimit             = 12 * time.Second
+	// Each lease request starts with the enrolled KeyDock server URL. It is a
+	// validated HTTPS address, so this bounds only malformed callers.
+	tunServerURLLimit = 2048
+	tunStartLimit     = 30 * time.Second
+	tunStopLimit      = 12 * time.Second
 )
 
 // One open connection owns the routes. The first reply acknowledges startup,
@@ -62,8 +65,8 @@ func readTUNReply(r io.Reader) error {
 	return nil
 }
 
-func openDarwinTUN(ctx context.Context, body []byte) (_ *darwinTUNLease, result error) {
-	if len(body) == 0 || len(body) > profileLimit {
+func openDarwinTUN(ctx context.Context, body []byte, serverURL string) (_ *darwinTUNLease, result error) {
+	if len(body) == 0 || len(body) > profileLimit || len(serverURL) > tunServerURLLimit {
 		return nil, errors.New("网络服务请求为空或超出大小限制")
 	}
 	ctx, cancel := context.WithTimeout(ctx, tunStartLimit)
@@ -82,6 +85,9 @@ func openDarwinTUN(ctx context.Context, body []byte) (_ *darwinTUNLease, result 
 	_ = conn.SetDeadline(deadline)
 	if err = readTUNReply(conn); err != nil {
 		return nil, err
+	}
+	if err = writeTUNFrame(conn, []byte(serverURL)); err != nil {
+		return nil, errors.New("无法向 KeyDock 网络后台服务发送请求")
 	}
 	if err = writeTUNFrame(conn, body); err != nil {
 		return nil, errors.New("无法向 KeyDock 网络后台服务发送请求")

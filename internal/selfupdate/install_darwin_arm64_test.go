@@ -4,11 +4,50 @@ package selfupdate
 
 import (
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"testing"
 )
+
+func TestDetachRetriesBusyVolumesBeforeForcing(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		regular, forced []error
+		wantErr         bool
+	}{
+		{"detaches on first try", []error{nil}, nil, false},
+		{"detaches after retries", []error{errors.New("busy"), errors.New("busy (mds)"), nil}, nil, false},
+		{"forced detach succeeds", []error{errors.New("busy"), errors.New("busy"), errors.New("busy")}, []error{nil}, false},
+		{"forced detach fails too", []error{errors.New("busy"), errors.New("busy"), errors.New("busy")}, []error{errors.New("stale mount")}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			regular, forced := tc.regular, tc.forced
+			var forcedCalls int
+			err := retryDetach(func(force bool) error {
+				if !force {
+					if len(regular) == 0 {
+						t.Fatal("too many regular detach attempts")
+					}
+					next := regular[0]
+					regular = regular[1:]
+					return next
+				}
+				forcedCalls++
+				if len(forced) == 0 {
+					t.Fatal("unexpected forced detach")
+				}
+				next := forced[0]
+				forced = forced[1:]
+				return next
+			})
+			if (err != nil) != tc.wantErr || forcedCalls != len(tc.forced) {
+				t.Fatalf("result %v, forced calls %d, want error %v and %d forced call(s)", err, forcedCalls, tc.wantErr, len(tc.forced))
+			}
+		})
+	}
+}
 
 func TestMacUpdateStagesAndSwapsBundle(t *testing.T) {
 	ctx := t.Context()

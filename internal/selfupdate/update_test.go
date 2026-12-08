@@ -145,3 +145,60 @@ func TestUpdateCheckRejectsUnsafeOrInconsistentResults(t *testing.T) {
 		})
 	}
 }
+
+func TestUpdateRequestsIdentifyThemselves(t *testing.T) {
+	var agent, accept string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		agent = r.Header.Get("User-Agent")
+		accept = r.Header.Get("Accept")
+	}))
+	defer server.Close()
+	response, err := get(t.Context(), updateHTTP, server.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	response.Body.Close()
+	if !strings.HasPrefix(agent, "keydock-connect/") || accept != "" {
+		t.Errorf("unexpected KeyDock headers: agent %q, accept %q", agent, accept)
+	}
+	var github *http.Request
+	client := &http.Client{Transport: testTransport(func(req *http.Request) (*http.Response, error) {
+		github = req
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("{}"))}, nil
+	})}
+	response, err = get(t.Context(), client, releasesByTag+"0.4.1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	response.Body.Close()
+	if github == nil || github.Header.Get("Accept") != "application/vnd.github+json" || github.Header.Get("User-Agent") == "" {
+		t.Errorf("GitHub API request was not attributed: %v", github)
+	}
+}
+
+func TestUpdateTrafficFollowsTheActiveLocalProxy(t *testing.T) {
+	t.Cleanup(func() { updateProxyAddr, updateProxyHTTP = "", nil; ProxyAddress = nil })
+	ProxyAddress = func() string { return "127.0.0.1:17890" }
+	client := updateClient()
+	if client == updateHTTP || client.CheckRedirect == nil {
+		t.Fatal("an active proxy did not switch the update client")
+	}
+	request, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "https://keydock.example/download", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxyURL, err := client.Transport.(*http.Transport).Proxy(request)
+	if err != nil || proxyURL.Host != "127.0.0.1:17890" || proxyURL.Scheme != "http" {
+		t.Fatalf("proxied transport dial target: %v, %v", proxyURL, err)
+	}
+	if updateClient() != client {
+		t.Error("the proxy client was rebuilt between requests")
+	}
+	ProxyAddress = func() string { return "" }
+	if updateClient() != updateHTTP {
+		t.Fatal("a stopped proxy did not restore direct dialing")
+	}
+	if updateClient() != updateHTTP {
+		t.Fatal("update requests are unstable without a proxy")
+	}
+}

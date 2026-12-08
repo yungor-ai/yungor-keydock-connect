@@ -79,13 +79,16 @@ func TestDarwinSystemProxyPreferencesLifecycle(t *testing.T) {
 			done := make(chan error, 1)
 			go func() {
 				defer server.Close()
-				err := serveDarwinTUNLease(t.Context(), server, func(ctx context.Context, body []byte, ready func() error) error {
-					return runDarwinNetworkService(ctx, "", body, ready)
+				err := serveDarwinTUNLease(t.Context(), server, func(ctx context.Context, body []byte, serverURL string, ready func() error) error {
+					return runDarwinNetworkService(ctx, "", body, ready, serverURL)
 				})
 				finishDarwinTUNLease(server, err)
 				done <- err
 			}()
 			if err := readTUNReply(client); err != nil {
+				t.Fatal(err)
+			}
+			if err := writeTUNFrame(client, nil); err != nil {
 				t.Fatal(err)
 			}
 			if err := writeTUNFrame(client, []byte(darwinSystemProxyRequest)); err != nil {

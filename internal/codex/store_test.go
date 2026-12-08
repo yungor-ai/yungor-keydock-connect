@@ -6,6 +6,7 @@ import (
 	"crypto/cipher"
 	"crypto/rand"
 	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -557,5 +558,68 @@ func TestModelEditDuringPrepareSurvivesRetry(t *testing.T) {
 	}
 	if !store.matches(home, dir, gateway, "newer", "next-key") {
 		t.Fatal("retry lost the newer model selection")
+	}
+}
+
+// Starting the helper through a symlink must not change the recorded command.
+func TestCanonicalPathResolvesSymlinkedLaunchers(t *testing.T) {
+	dir := t.TempDir()
+	real := filepath.Join(dir, "KeyDock Connect")
+	if err := os.WriteFile(real, nil, 0700); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "keydock-connect")
+	if err := os.Symlink(real, link); err != nil {
+		t.Skipf("symbolic links are unavailable on this account: %v", err)
+	}
+	// macOS t.TempDir reports /var/... while EvalSymlinks resolves /var ->
+	// /private/var, so the expectation needs the same canonicalization.
+	resolved, err := filepath.EvalSymlinks(real)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := canonicalPath(link); got != resolved {
+		t.Fatalf("canonicalPath(%q) = %q, want %q", link, got, resolved)
+	}
+	missing := filepath.Join(dir, "missing")
+	if got := canonicalPath(missing); got != missing {
+		t.Fatalf("an unresolvable path was rewritten to %q", got)
+	}
+}
+
+// One locked pass reports the live model and the provider selection together.
+func TestStateReadsModelAndSelectionInOnePass(t *testing.T) {
+	store, home, dir := testStore(t), t.TempDir(), t.TempDir()
+	path := filepath.Join(home, "config.toml")
+	mustWrite(t, path, "model = 'old-model'\n\"model_provider\" = 'elsewhere'\n")
+	if _, _, err := store.state(home, dir, gateway, "key"); !errors.Is(err, profileMismatch) {
+		t.Fatalf("a fresh install reported %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, stateName)); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("a status read created state files: %v", err)
+	}
+	if err := store.apply(home, dir, gateway, "model-a", "token-a"); err != nil {
+		t.Fatal(err)
+	}
+	model, configured, err := store.state(home, dir, gateway, "token-a")
+	if err != nil || model != "model-a" || !configured {
+		t.Fatalf("configured state: model %q, configured %v, error %v", model, configured, err)
+	}
+	// A foreign profile mismatches while the KeyDock provider stays selected.
+	if model, configured, err = store.state(home, dir, gateway, "token-b"); !errors.Is(err, profileMismatch) || model != "" || !configured {
+		t.Fatalf("mismatched profile: model %q, configured %v, error %v", model, configured, err)
+	}
+	// Removing the model value fails the lookup but keeps the provider selection.
+	broken := strings.Replace(read(t, path), `model = "model-a"`, `model = ""`, 1)
+	mustWrite(t, path, broken)
+	if model, configured, err = store.state(home, dir, gateway, "token-a"); !errors.Is(err, invalidModel) || model != "" || !configured {
+		t.Fatalf("invalid model value: model %q, configured %v, error %v", model, configured, err)
+	}
+	// An unrelated provider deselects KeyDock entirely.
+	if err := store.restore(home, dir); err != nil {
+		t.Fatal(err)
+	}
+	if _, configured, _ = store.state(home, dir, gateway, "token-a"); configured {
+		t.Fatal("a restored configuration still reported the KeyDock provider")
 	}
 }

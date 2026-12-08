@@ -12,13 +12,13 @@ import (
 
 const darwinRegisterRequest = "KeyDock-Reserve-Registration/1"
 
-func serveRegisteredDarwinService(ctx context.Context, args []string, corePath string, body []byte, ready func() error) error {
+func serveRegisteredDarwinService(ctx context.Context, args []string, corePath string, body []byte, ready func() error, serverURL string) error {
 	current := len(args) == 2 && args[0] == "--tun-daemon" && args[1] == connect.Version()
 	if string(body) != darwinRegisterRequest {
 		if !current {
 			return errors.New("网络后台服务仍使用旧版注册信息，请从新版 KeyDock Connect 启用代理")
 		}
-		return runDarwinNetworkService(ctx, corePath, body, ready)
+		return runDarwinNetworkService(ctx, corePath, body, ready, serverURL)
 	}
 	if current {
 		return errors.New("后台服务已经更新，请重新启用代理")
@@ -39,7 +39,7 @@ func PrepareDarwinRegistration(ctx context.Context) (func(), error) {
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	return prepareDarwinRegistration(ctx, probeDarwinRegistration, func() (func(), error) {
-		lease, err := openDarwinTUN(ctx, []byte(darwinRegisterRequest))
+		lease, err := openDarwinTUN(ctx, []byte(darwinRegisterRequest), "")
 		if err != nil {
 			return nil, err
 		}

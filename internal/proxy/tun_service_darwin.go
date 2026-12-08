@@ -117,6 +117,7 @@ func runDarwinTUNService() error {
 		return errors.New("网络后台服务需要正式签名的 KeyDock Connect 安装包")
 	}
 	defer C.free(unsafe.Pointer(requirement))
+	cleanOrphanDarwinRuntime(darwinTUNRuntime, uint32(os.Geteuid()))
 	executable, err := os.Executable()
 	if err != nil || !filepath.IsAbs(executable) {
 		return errors.New("无法定位内置代理核心")
@@ -182,11 +183,11 @@ func runDarwinTUNService() error {
 				session, cancel := context.WithCancel(ctx)
 				defer cancel()
 				go watchTUNConsole(session, request.uid, cancel)
-				err := serveDarwinTUNLease(session, conn, func(ctx context.Context, body []byte, ready func() error) error {
+				err := serveDarwinTUNLease(session, conn, func(ctx context.Context, body []byte, serverURL string, ready func() error) error {
 					if darwinTUNExecutableChanged(executable, original) {
 						return errDarwinTUNRestart
 					}
-					return serveRegisteredDarwinService(ctx, os.Args[1:], corePath, body, ready)
+					return serveRegisteredDarwinService(ctx, os.Args[1:], corePath, body, ready, serverURL)
 				})
 				// The session is free before teardown is acknowledged.
 				lease.Unlock()
@@ -205,7 +206,7 @@ func probeDarwinRegistration() int {
 	return int(C.kdTUNRequest(-1, requirement))
 }
 
-func runDarwinNetworkService(ctx context.Context, corePath string, body []byte, ready func() error) error {
+func runDarwinNetworkService(ctx context.Context, corePath string, body []byte, ready func() error, serverURL string) error {
 	// Clear a prior lease's retryable cleanup before another mode is admitted.
 	if err := updateDarwinSystemProxy(false); err != nil {
 		return err
@@ -213,7 +214,7 @@ func runDarwinNetworkService(ctx context.Context, corePath string, body []byte, 
 	if string(body) == darwinSystemProxyRequest {
 		return runDarwinSystemProxy(ctx, ready)
 	}
-	return runDarwinTUN(ctx, corePath, body, ready)
+	return runDarwinTUN(ctx, corePath, body, ready, serverURL)
 }
 
 func darwinTUNExecutableChanged(path string, original os.FileInfo) bool {
@@ -253,12 +254,16 @@ func watchTUNConsole(ctx context.Context, uid C.uid_t, cancel context.CancelFunc
 	}
 }
 
-func serveDarwinTUNLease(parent context.Context, conn net.Conn, run func(context.Context, []byte, func() error) error) error {
+func serveDarwinTUNLease(parent context.Context, conn net.Conn, run func(context.Context, []byte, string, func() error) error) error {
 	_ = conn.SetWriteDeadline(time.Now().Add(time.Second))
 	if err := writeTUNFrame(conn, nil); err != nil {
 		return err
 	}
 	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	serverURL, err := readTUNFrame(conn, tunServerURLLimit)
+	if err != nil {
+		return errors.New("网络服务请求无效或超出大小限制")
+	}
 	body, err := readTUNFrame(conn, profileLimit)
 	if err != nil || len(body) == 0 {
 		return errors.New("网络服务请求无效或超出大小限制")
@@ -272,7 +277,7 @@ func serveDarwinTUNLease(parent context.Context, conn net.Conn, run func(context
 		cancel()
 	}()
 	started := false
-	err = run(ctx, body, func() error {
+	err = run(ctx, body, string(serverURL), func() error {
 		_ = conn.SetWriteDeadline(time.Now().Add(3 * time.Second))
 		err := writeTUNFrame(conn, nil)
 		started = err == nil

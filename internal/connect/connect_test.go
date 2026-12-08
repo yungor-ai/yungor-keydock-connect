@@ -162,6 +162,23 @@ func TestModelRequiresCompletedNonemptyGeneration(t *testing.T) {
 		{"failed stream", "text/event-stream", "data: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"error\":{\"message\":\"fixture-api-key\"}}}\n\n", false},
 		{"no real endpoint", "text/html", "<body>successful</body>", false},
 	}
+	for _, tc := range []struct {
+		name, body string
+		success    bool
+	}{
+		// Some gateways close the stream without the trailing blank separator
+		// after the final data line; that buffered event must still be parsed.
+		{"sse without trailing blank line", "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"OK\"}]}]}}", true},
+		{"sse deltas then completed at eof", "data: {\"type\":\"response.output_text.delta\",\"delta\":\"OK\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}", true},
+		{"sse completed without text at eof", "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}", false},
+		{"sse truncated json at eof", "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"compl", false},
+	} {
+		t.Run("eof "+tc.name, func(t *testing.T) {
+			if (completedStream(strings.NewReader(tc.body)) == nil) != tc.success {
+				t.Fatalf("unexpected result for %q", tc.body)
+			}
+		})
+	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			s := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -184,5 +201,17 @@ func TestModelRequiresCompletedNonemptyGeneration(t *testing.T) {
 				t.Fatalf("unexpected result %v", err)
 			}
 		})
+	}
+}
+
+type brokenStream struct{}
+
+func (brokenStream) Read([]byte) (int, error) { return 0, io.ErrUnexpectedEOF }
+
+// A transport failure mid-stream must be reported as an incomplete generation,
+// never mistaken for a successfully buffered final event.
+func TestCompletedStreamRejectsReadFailures(t *testing.T) {
+	if err := completedStream(brokenStream{}); err == nil {
+		t.Fatal("a read failure was treated as a completed stream")
 	}
 }

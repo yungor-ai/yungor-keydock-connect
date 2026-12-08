@@ -162,7 +162,7 @@ func (m *Manager) startSystemProfileLocked(ctx context.Context, profile localPro
 	if err != nil {
 		return err
 	}
-	p.systemProxy, err = openDarwinTUN(ctx, []byte(darwinSystemProxyRequest))
+	p.systemProxy, err = openDarwinTUN(ctx, []byte(darwinSystemProxyRequest), "")
 	if err != nil {
 		return errors.Join(fmt.Errorf("未能启用系统代理，请稍后重试以连接最新版后台服务：%w", err), closeLocalChild(p))
 	}
@@ -174,7 +174,13 @@ func (m *Manager) startSystemProfileLocked(ctx context.Context, profile localPro
 func (m *Manager) startTUNProfileLocked(ctx context.Context, profile localProfile) (result error) {
 	started := time.Now()
 	defer func() { m.logStage("proxy.tun_ready", started, result) }()
-	lease, err := openDarwinTUN(ctx, profile.body)
+	// The enrolled KeyDock server must resolve outside the Fake-IP range so the
+	// network check compares the real exit address.
+	var serverURL string
+	if m.EnrolledServer != nil {
+		serverURL = m.EnrolledServer()
+	}
+	lease, err := openDarwinTUN(ctx, profile.body, serverURL)
 	if err != nil {
 		return err
 	}
@@ -320,12 +326,17 @@ func (m *Manager) spawnLocal(profile localProfile, purpose string) (_ *child, re
 // Observe exit without reaping our child. Its PID remains reserved while we
 // finish the private group, including a core orphaned by a forced worker exit.
 func waitLocalWorkerExit(pid int) (clean bool, err error) {
+	// A concurrent fork must not inherit the notification queue descriptor.
+	syscall.ForkLock.RLock()
 	queue, err := unix.Kqueue()
+	if err == nil {
+		unix.CloseOnExec(queue)
+	}
+	syscall.ForkLock.RUnlock()
 	if err != nil {
 		return false, err
 	}
 	defer unix.Close(queue)
-	unix.CloseOnExec(queue)
 	changes := []unix.Kevent_t{{
 		Ident: uint64(pid), Filter: unix.EVFILT_PROC, Flags: unix.EV_ADD | unix.EV_ONESHOT,
 		Fflags: unix.NOTE_EXIT | unix.NOTE_EXITSTATUS,

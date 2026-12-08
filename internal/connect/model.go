@@ -132,18 +132,8 @@ func completedStream(body io.Reader) error {
 	scanner.Buffer(make([]byte, 4096), modelLimit)
 	var data bytes.Buffer
 	var hasText bool
-	for scanner.Scan() {
-		line := scanner.Bytes()
-		if bytes.HasPrefix(line, []byte("data:")) {
-			fragment := bytes.TrimPrefix(line, []byte("data:"))
-			if data.Len() > 0 {
-				data.WriteByte('\n')
-			}
-			data.Write(bytes.TrimPrefix(fragment, []byte(" ")))
-		}
-		if len(line) != 0 || data.Len() == 0 {
-			continue
-		}
+	var completed bool
+	dispatch := func() error {
 		var event struct {
 			Type     string        `json:"type"`
 			Delta    string        `json:"delta"`
@@ -165,8 +155,38 @@ func completedStream(body io.Reader) error {
 			if limited.N == 0 || !event.Response.completed() || (!event.Response.hasText() && !hasText) {
 				return errNoCompletion
 			}
-			return nil
+			completed = true
 		}
+		return nil
+	}
+	for scanner.Scan() {
+		line := scanner.Bytes()
+		if bytes.HasPrefix(line, []byte("data:")) {
+			fragment := bytes.TrimPrefix(line, []byte("data:"))
+			if data.Len() > 0 {
+				data.WriteByte('\n')
+			}
+			data.Write(bytes.TrimPrefix(fragment, []byte(" ")))
+		}
+		if len(line) != 0 || data.Len() == 0 {
+			continue
+		}
+		if err := dispatch(); err != nil {
+			return err
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		return errNoCompletion
+	}
+	// A server may end the stream right after the completed event without its
+	// trailing blank separator line; that buffered event still counts.
+	if data.Len() > 0 {
+		if err := dispatch(); err != nil {
+			return err
+		}
+	}
+	if completed {
+		return nil
 	}
 	return errNoCompletion
 }
