@@ -484,11 +484,14 @@ public static class KeyDockWindowProbe {
         var thread=new System.Threading.Thread(new System.Threading.ThreadStart(delegate(){try{SetThreadDpiAwarenessContext((IntPtr)(-4));capture();}catch(Exception e){failure=e;}}));
         thread.IsBackground=true;thread.Start();
         if(!thread.Join(8000))throw new TimeoutException("Native screenshot timed out");
-        if(failure!=null)throw new Exception("Native capture failed",failure);
+        if(failure!=null)throw new Exception("Native capture failed: "+failure.Message,failure);
     }
-    public static void Capture(IntPtr hwnd,string path,string heading){BoundedCapture(delegate(){CaptureWindow(hwnd,path,heading);});}
+    public static void Capture(IntPtr hwnd,string path,string heading){Capture(hwnd,path,heading,26);}
+    public static void Capture(IntPtr hwnd,string path,string heading,int minHeadingRowHeight){
+        BoundedCapture(delegate(){CaptureWindow(hwnd,path,heading,minHeadingRowHeight);});
+    }
 
-    private static void SaveWindow(Bitmap image,string path,IntPtr hwnd,Rectangle frame,string heading,string source){
+    private static void SaveWindow(Bitmap image,string path,IntPtr hwnd,Rectangle frame,string heading,string source,int minHeadingRowHeight){
         image.Save(path,ImageFormat.Png);
         if(String.IsNullOrEmpty(heading))return;
         IntPtr label=IntPtr.Zero;
@@ -513,11 +516,11 @@ public static class KeyDockWindowProbe {
         }
         int ink=Math.Max(0,bottom-top+1);
         Console.WriteLine("Heading capture: {0}, DPI {1}, row {2}, STATIC {3}, visible ink y {4}..{5} ({6} px)",source,dpi,row,area,top,bottom,ink);
-        if(dpi<=0 || area.Height*96<12*dpi || row.Height*96<26*dpi || !row.Contains(area) || ink*96<10*dpi){
+        if(dpi<=0 || area.Height*96<12*dpi || row.Height*96<minHeadingRowHeight*dpi || !row.Contains(area) || ink*96<10*dpi){
             throw new Exception("The native title is clipped or its text was not painted in full");
         }
     }
-    private static void CaptureWindow(IntPtr hwnd,string path,string heading=null){
+    private static void CaptureWindow(IntPtr hwnd,string path,string heading=null,int minHeadingRowHeight=0){
         DwmFlush();
         Rect r;if(!GetWindowRect(hwnd,out r))throw new Exception("Cannot read native window bounds");
         var window=Rectangle.FromLTRB(r.left,r.top,r.right,r.bottom);
@@ -541,7 +544,7 @@ public static class KeyDockWindowProbe {
             try{
                 using(var screen=new Bitmap(visible.Width,visible.Height,PixelFormat.Format24bppRgb)){
                     using(var g=Graphics.FromImage(screen))g.CopyFromScreen(visible.Location,Point.Empty,screen.Size);
-                    if(HasContent(screen,new Rectangle(Point.Empty,screen.Size))){SaveWindow(screen,path,hwnd,visible,heading,"desktop");return;}
+                    if(HasContent(screen,new Rectangle(Point.Empty,screen.Size))){SaveWindow(screen,path,hwnd,visible,heading,"desktop",minHeadingRowHeight);return;}
                 }
             }catch(System.ComponentModel.Win32Exception){ /* Session may lack a readable desktop. */ }
         }
@@ -554,7 +557,7 @@ public static class KeyDockWindowProbe {
             }
             var crop=visible;crop.Offset(-window.Left,-window.Top);
             if(!ok || !HasContent(surface,crop))throw new Exception("Windows returned an empty native window capture");
-            using(var result=surface.Clone(crop,PixelFormat.Format24bppRgb))SaveWindow(result,path,hwnd,visible,heading,"PrintWindow");
+            using(var result=surface.Clone(crop,PixelFormat.Format24bppRgb))SaveWindow(result,path,hwnd,visible,heading,"PrintWindow",minHeadingRowHeight);
         }
     }
     public static void CaptureTray(IntPtr popup,IntPtr sink,string path){BoundedCapture(delegate(){CaptureTrayWindow(popup,sink,path);});}

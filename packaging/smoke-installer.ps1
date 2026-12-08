@@ -369,7 +369,8 @@ try {
         [KeyDockWindowProbe]::Child($modelDialog,'label','已完成文本调用检测。') -ne [IntPtr]::Zero -and
         [KeyDockWindowProbe]::Child($modelDialog,'button','检测全部') -ne [IntPtr]::Zero
     }
-    [KeyDockWindowProbe]::Capture($modelDialog,(Join-Path $shots '03-model-detection.png'),'文本调用检测')
+    # The dialog heading is a standalone label without a padded title row.
+    [KeyDockWindowProbe]::Capture($modelDialog,(Join-Path $shots '03-model-detection.png'),'文本调用检测',0)
     $holdModelProbe = Join-Path $testRoot 'hold-restricted-model-probe'
     $null = New-Item -ItemType File -Path $holdModelProbe
     [KeyDockWindowProbe]::Click([KeyDockWindowProbe]::Child($modelDialog,'button','检测全部'))
