@@ -38,6 +38,7 @@ static NSString *const reopenNotification = @"ai.yungor.keydock-connect.reopen";
 @property NSISO8601DateFormatter *modelCheckTimeParser;
 @property BOOL modelChecksRunning;
 @property BOOL modelChecksStopping;
+@property BOOL modelChecksAvailable;
 @property NSTextField *modelDetails;
 @property NSTextField *modelNotice;
 @property NSString *assignedModel;
@@ -552,8 +553,8 @@ static NSGridView *checkGrid(NSArray<NSArray<NSView *> *> *checks, NSUInteger st
     self.modelCheckCloseButton.keyEquivalent = @"\e";
     self.modelCheckButton = [self button:@"检测全部" action:@selector(toggleModelChecks:)];
     self.modelCheckButton.accessibilityIdentifier = @"keydock.model-check-run";
-    self.modelCheckButton.toolTip = @"用当前设备授权依次测试网关列出的模型";
-    NSTextField *help = wrappedLabel(@"检测当前服务器的 Responses 文本调用。已排除的模型会跳过，其余检测会产生少量用量。", 12, muted());
+    self.modelCheckButton.toolTip = @"用当前设备授权依次测试可进行文本检测的模型";
+    NSTextField *help = wrappedLabel(@"检测当前服务器的 Responses 文本调用。无法检测的模型会跳过，其余检测消耗少量用量。", 12, muted());
 
     self.modelChecks = @[];
     self.modelCheckTimeParser = [NSISO8601DateFormatter new];
@@ -637,6 +638,7 @@ static NSGridView *checkGrid(NSArray<NSArray<NSView *> *> *checks, NSUInteger st
     if ([status isEqualToString:@"failed"]) return @"文本检测失败";
     if ([status isEqualToString:@"unsupported"]) return @"不支持文本检测";
     if ([status isEqualToString:@"hidden"]) return @"网关隐藏";
+    if ([status isEqualToString:@"skipped"]) return @"已跳过";
     if ([status isEqualToString:@"undetermined"]) return @"文本能力待确认";
     return @"待验证";
 }
@@ -654,11 +656,8 @@ static NSGridView *checkGrid(NSArray<NSArray<NSView *> *> *checks, NSUInteger st
 
 - (void)renderModelCheckButton {
     self.modelCheckButton.title = self.modelChecksRunning ? @"停止检测" : @"检测全部";
-    BOOL hasProbe = [self.modelChecks indexOfObjectPassingTest:^BOOL(NSDictionary *row, NSUInteger idx, BOOL *stop) {
-        return ![row[@"Status"] isEqualToString:@"unsupported"] && ![row[@"Status"] isEqualToString:@"hidden"];
-    }] != NSNotFound;
     self.modelCheckButton.enabled = self.modelChecksRunning ? !self.modelChecksStopping && !self.quitting :
-        self.paired && !self.busy && !self.quitting && self.modelRefreshes == 0 && hasProbe;
+        self.paired && !self.busy && !self.quitting && self.modelRefreshes == 0 && self.modelChecksAvailable;
 }
 
 - (void)stopModelChecks {
@@ -1172,7 +1171,7 @@ void kdChangeModelRefreshes(int change) {
     });
 }
 
-void kdSetModelChecks(const char *checks, int running) {
+void kdSetModelChecks(const char *checks, int running, int available) {
     @autoreleasepool {
         NSData *data = [str(checks) dataUsingEncoding:NSUTF8StringEncoding];
         id decoded = [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL];
@@ -1180,6 +1179,7 @@ void kdSetModelChecks(const char *checks, int running) {
         dispatch_async(dispatch_get_main_queue(), ^{
             if (ui.quitting) return;
             if (running) ui.modelChecksRunning = YES;
+            ui.modelChecksAvailable = available != 0;
             [ui updateModelChecks:rows];
         });
     }

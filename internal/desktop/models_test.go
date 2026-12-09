@@ -80,6 +80,70 @@ func TestExplicitlyIncompatibleModelsAreSkippedAndCannotBeSaved(t *testing.T) {
 	}
 }
 
+func TestImageModelFallbackSkipsOnlyUnknownCapabilities(t *testing.T) {
+	c, _ := deviceTest(t)
+	if err := c.Connect(t.Context(), address, enrollmentKey, nil); err != nil {
+		t.Fatal(err)
+	}
+	models := []connect.Model{
+		{ID: "provider/GPT-IMAGE-2"},
+		{ID: "chatgpt-image-latest"},
+		{ID: "dall-e"},
+		{ID: "gpt-image-text", Text: connect.TextSupported},
+		{ID: "dall-e-unsupported", Text: connect.TextUnsupported},
+		{ID: "chatgpt-image-hidden", CodexHidden: true},
+		{ID: "gpt-vision-image-input"},
+	}
+	c.ops.ListModels = func(context.Context, connect.Profile) ([]connect.Model, error) {
+		return models, nil
+	}
+	if err := c.RefreshModels(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	before := c.State()
+	wantStatus := []string{"skipped", "skipped", "skipped", "pending", "unsupported", "hidden", "pending"}
+	if !before.ModelChecksAvailable || len(before.ModelChecks) != len(wantStatus) {
+		t.Fatalf("unexpected model availability or row count: %v, %d", before.ModelChecksAvailable, len(before.ModelChecks))
+	}
+	for i, check := range before.ModelChecks {
+		if check.Model != models[i].ID || check.Status != wantStatus[i] || !check.CheckedAt.IsZero() {
+			t.Fatalf("model %q: got %+v, want status %q", models[i].ID, check, wantStatus[i])
+		}
+	}
+	wantChoices := []string{assigned.Model, "provider/GPT-IMAGE-2", "chatgpt-image-latest", "dall-e", "gpt-image-text", "gpt-vision-image-input"}
+	if options := modelOptionIDs(before.ModelOptions); !slices.Equal(options, wantChoices) {
+		t.Fatalf("model options %v, want %v", options, wantChoices)
+	}
+
+	var called []string
+	c.ops.TestModel = func(_ context.Context, p connect.Profile) error {
+		called = append(called, p.Model)
+		return nil
+	}
+	if err := c.CheckModels(t.Context(), nil); err != nil {
+		t.Fatal(err)
+	}
+	wantCalled := []string{"gpt-image-text", "gpt-vision-image-input"}
+	if !slices.Equal(called, wantCalled) {
+		t.Fatalf("tested %v, want %v", called, wantCalled)
+	}
+	c.ops.SetModel = c.ops.Apply
+	if err := c.SelectModel(t.Context(), "provider/GPT-IMAGE-2"); err != nil || c.State().Model != "provider/GPT-IMAGE-2" {
+		t.Fatalf("skipped model could not be saved: %v", err)
+	}
+
+	models = models[:3]
+	if err := c.RefreshModels(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if c.State().ModelChecksAvailable {
+		t.Fatal("an image-only catalog enabled text detection")
+	}
+	if err := c.CheckModels(t.Context(), nil); err == nil || !slices.Equal(called, wantCalled) {
+		t.Fatalf("image-only check: called %v, error %v", called, err)
+	}
+}
+
 func TestDefaultModelProvenanceSurvivesStorageAndLegacyRecords(t *testing.T) {
 	for _, tc := range []struct {
 		name, label string

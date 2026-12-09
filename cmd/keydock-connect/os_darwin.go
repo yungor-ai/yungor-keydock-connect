@@ -138,7 +138,7 @@ func (current *macWindow) publishState(initial bool) desktop.State {
 	checks, _ := json.Marshal(state.ModelChecks)
 	modelChecks := C.CString(string(checks))
 	defer C.free(unsafe.Pointer(modelChecks))
-	C.kdSetModelChecks(modelChecks, cFlag(state.ModelChecksRunning))
+	C.kdSetModelChecks(modelChecks, cFlag(state.ModelChecksRunning), cFlag(state.ModelChecksAvailable))
 	return state
 }
 

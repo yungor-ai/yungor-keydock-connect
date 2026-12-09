@@ -207,6 +207,8 @@ func modelCheckStatus(status string) string {
 		return "不支持文本检测"
 	case "hidden":
 		return "网关隐藏"
+	case "skipped":
+		return "已跳过"
 	case "undetermined":
 		return "文本能力待确认"
 	default:
@@ -229,7 +231,7 @@ func (ui *nativeWindow) showModelCheckDialog() {
 		Layout: d.VBox{Margins: d.Margins{Left: 16, Top: 14, Right: 16, Bottom: 14}, Spacing: 8},
 		Children: []d.Widget{
 			d.Label{Text: "文本调用检测", Font: uiFont(13, true), TextColor: ui.colors.ink},
-			d.TextLabel{Text: "检测当前服务器的 Responses 文本调用。已排除的模型会跳过，其余检测会产生少量用量。",
+			d.TextLabel{Text: "检测当前服务器的 Responses 文本调用。无法检测的模型会跳过，其余检测消耗少量用量。",
 				NoPrefix: true, TextColor: ui.colors.muted, MinSize: d.Size{Width: 350}},
 			note(&popup.empty),
 			d.TableView{AssignTo: &popup.table, Model: &popup.rows,

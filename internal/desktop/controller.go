@@ -180,7 +180,7 @@ func (c *Controller) State() State {
 	}
 	return State{ServerURL: p.ServerURL, Device: p.DeviceName, Account: account, Model: displayModel, Base: p.BaseURL, Paired: paired,
 		Configured: model != "", AssignedModel: assignedModel, ModelOptions: modelChoices(p.Profile, model, modelChecks),
-		ModelOptionsError: listErr, ModelEnrollment: modelEnrollment, ModelChecks: modelChecks, ModelChecksRunning: modelChecksRunning, ModelChecksAvailable: slices.ContainsFunc(modelChecks, ModelCheck.eligible),
+		ModelOptionsError: listErr, ModelEnrollment: modelEnrollment, ModelChecks: modelChecks, ModelChecksRunning: modelChecksRunning, ModelChecksAvailable: slices.ContainsFunc(modelChecks, ModelCheck.testable),
 		Restorable: restorable, Proxy: mode != "", Subscription: p.SubscriptionURL != "",
 		ProxyMode: mode, ProxyAddress: c.ProxyAddress(), SubscriptionCheckedAt: checkedAt, SubscriptionUpdatedAt: p.SubscriptionUpdatedAt, SubscriptionRefreshFailed: refreshFailed}
 }

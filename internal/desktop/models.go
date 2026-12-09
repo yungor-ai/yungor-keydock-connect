@@ -20,8 +20,25 @@ type ModelCheck struct {
 	CodexHidden            bool
 }
 
+const modelCheckSkipped = "skipped"
+
 func (check ModelCheck) eligible() bool {
 	return !check.CodexHidden && check.Text != connect.TextUnsupported
+}
+
+func (check ModelCheck) testable() bool {
+	return check.eligible() && check.Status != modelCheckSkipped
+}
+
+func knownImageModel(id string) bool {
+	// Gateways may qualify a model ID with a provider namespace.
+	name := strings.ToLower(id[strings.LastIndexByte(id, '/')+1:])
+	for _, family := range []string{"gpt-image", "chatgpt-image", "dall-e"} {
+		if name == family || strings.HasPrefix(name, family+"-") {
+			return true
+		}
+	}
+	return false
 }
 
 type ModelOption struct {
@@ -109,6 +126,8 @@ func (c *Controller) RefreshModels(ctx context.Context) error {
 						check.Status, check.Message = "unsupported", "网关声明该模型不支持 Responses 文本调用，已跳过检测"
 					case model.CodexHidden:
 						check.Status, check.Message = "hidden", "网关将该模型从 Codex 模型选择中隐藏，已跳过检测"
+					case model.Text == connect.TextUnknown && knownImageModel(model.ID):
+						check.Status, check.Message = modelCheckSkipped, "生图模型不适用文本检测"
 					}
 				}
 				checks[model.ID] = check
@@ -136,7 +155,7 @@ func (c *Controller) modelCheckSnapshot() []ModelCheck {
 	return checks
 }
 
-// CheckModels tests the registered gateway's advertised models sequentially.
+// CheckModels sequentially probes models eligible for text detection.
 // A catalog refresh may preserve unchanged rows while an enrollment change stops the batch.
 func (c *Controller) CheckModels(ctx context.Context, report func()) error {
 	if err := ctx.Err(); err != nil {
@@ -158,7 +177,7 @@ func (c *Controller) CheckModels(ctx context.Context, report func()) error {
 	}
 	checks := make([]*ModelCheck, 0, len(c.modelCatalog))
 	for _, model := range c.modelCatalog {
-		if check := c.modelChecks[model.ID]; check.eligible() {
+		if check := c.modelChecks[model.ID]; check.testable() {
 			checks = append(checks, check)
 		}
 	}
