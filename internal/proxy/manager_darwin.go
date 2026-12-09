@@ -514,9 +514,11 @@ func ownsDarwinListener(ctx context.Context, pid, port int) bool {
 func darwinListenerOwnership(ctx context.Context, pid, port int) (owned, foreign bool) {
 	pidText := strconv.Itoa(pid)
 	address := localAddress(port)
-	wildcard := "*:" + strconv.Itoa(port)
+	portText := strconv.Itoa(port)
+	wildcard := "*:" + portText
 	listener := func(protocol string, filter ...string) bool {
-		args := []string{"-nP", "-a", "-i4" + protocol + "@" + address, "-Fn"}
+		// An address filter would hide wildcard listeners bound to this port.
+		args := []string{"-nP", "-a", "-i4" + protocol + ":" + portText, "-Fn"}
 		out, err := exec.CommandContext(ctx, "/usr/sbin/lsof", append(args, filter...)...).Output()
 		if err != nil {
 			return false

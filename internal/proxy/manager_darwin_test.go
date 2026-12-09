@@ -50,6 +50,15 @@ func TestMain(m *testing.M) {
 }
 
 func TestDarwinLocalPortCollision(t *testing.T) {
+	wildcard, err := net.Listen("tcp4", "0.0.0.0:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer wildcard.Close()
+	if own, foreign := darwinListenerOwnership(t.Context(), os.Getpid(), wildcard.Addr().(*net.TCPAddr).Port); own || !foreign {
+		t.Fatal("missed the wildcard TCP listener")
+	}
+
 	listener, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
