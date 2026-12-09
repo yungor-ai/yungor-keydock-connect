@@ -6,14 +6,18 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"net"
+	"strconv"
+	"strings"
 	"time"
 )
 
 const (
 	// Distinct from every supported YAML subscription (a mapping).
-	darwinSystemProxyRequest = "KeyDock-Set-System-Proxy/1"
+	darwinSystemProxyPrefix  = "KeyDock-Set-System-Proxy/"
+	darwinSystemProxyVersion = "2"
 	tunReplyLimit            = 4096
 	// Each lease request starts with the enrolled KeyDock server URL. It is a
 	// validated HTTPS address, so this bounds only malformed callers.
@@ -21,6 +25,24 @@ const (
 	tunStartLimit     = 30 * time.Second
 	tunStopLimit      = 12 * time.Second
 )
+
+func systemProxyLeaseRequest(port, worker, core int) []byte {
+	return fmt.Appendf(nil, "%s%s %d %d %d", darwinSystemProxyPrefix, darwinSystemProxyVersion, port, worker, core)
+}
+
+func parseSystemProxyLease(body []byte) (port, worker, core int, err error) {
+	fields := strings.Fields(string(body))
+	if len(fields) != 4 || fields[0] != darwinSystemProxyPrefix+darwinSystemProxyVersion {
+		return 0, 0, 0, errors.New("网络后台服务无法识别系统代理会话，请使用新版 KeyDock Connect")
+	}
+	port, portErr := strconv.Atoi(fields[1])
+	worker, workerErr := strconv.Atoi(fields[2])
+	core, coreErr := strconv.Atoi(fields[3])
+	if portErr != nil || workerErr != nil || coreErr != nil || port < 1 || port > 65535 || worker < 2 || core < 2 || worker == core {
+		return 0, 0, 0, errors.New("本机代理会话参数无效")
+	}
+	return port, worker, core, nil
+}
 
 // One open connection owns the routes. The first reply acknowledges startup,
 // and the second reports teardown. EOF also requests teardown.

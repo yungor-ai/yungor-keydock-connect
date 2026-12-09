@@ -41,7 +41,7 @@ func TestFetchScopedDevice(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if p.Key != api || p.DeviceName != "Office laptop" || p.Model != "test-model" || p.BaseURL != "https://model.example.test/custom/v1" {
+		if p.Key != api || p.DeviceName != "Office laptop" || p.Model != "test-model" || p.ModelSource != ModelSourceServer || p.BaseURL != "https://model.example.test/custom/v1" {
 			t.Fatal("profile mismatch")
 		}
 		if u, _ := available.(string); p.SubscriptionURL != u {
@@ -114,7 +114,7 @@ func TestFetchDefaultsUnassignedModel(t *testing.T) {
 			}))
 			defer s.Close()
 			got, err := (Client{HTTP: s.Client()}).Fetch(context.Background(), s.URL, device)
-			if err != nil || got.Model != "gpt-6.2-sol" || got.Key != api {
+			if err != nil || got.Model != "gpt-6.2-sol" || got.ModelSource != ModelSourceFallback || got.Key != api {
 				t.Fatalf("model fallback failed: model %q, error %v", got.Model, err)
 			}
 		})
@@ -131,8 +131,83 @@ func TestListModelsUsesSavedGatewayAndAPIKey(t *testing.T) {
 	}))
 	defer server.Close()
 	actual, err := (Client{HTTP: server.Client()}).ListModels(t.Context(), Profile{BaseURL: server.URL + "/prefix/v1/", Key: api})
-	if err != nil || !slices.Equal(actual, []string{"first", "second"}) {
+	if err != nil || !slices.Equal(actual, []Model{{ID: "first"}, {ID: "second"}}) {
 		t.Fatalf("got %v, %v", actual, err)
+	}
+}
+
+func TestListModelsReadsExplicitTextCapabilities(t *testing.T) {
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, `{"data":[
+			{"id":"listed-only"},
+			{"id":"malformed","supported_endpoints":{}},
+			{"id":"image-only","output_modalities":["image"]},
+			{"id":"embedding-only","supported_endpoints":["/v1/embeddings"]},
+			{"id":"chat-only","supported_endpoints":["/v1/chat/completions"]},
+			{"id":"responses","supported_endpoints":["/v1/responses"]},
+			{"id":"text-modalities","modalities":{"status":"known","input":["text","image"],"output":["text"]}},
+			{"id":"metadata-unknown","modalities":{"status":"unknown","output":["image"]}},
+			{"id":"contradictory","supported_endpoints":["/responses"],"output_modalities":["image"]},
+			{"id":"repeated","supported_endpoints":["/responses"]},
+			{"id":"repeated","supported_endpoints":["/v1/chat/completions"]}
+		]}`)
+	}))
+	defer server.Close()
+	got, err := (Client{HTTP: server.Client()}).ListModels(t.Context(), Profile{BaseURL: server.URL, Key: api})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []Model{
+		{ID: "chat-only", Text: TextUnsupported},
+		{ID: "contradictory", Text: TextUnsupported},
+		{ID: "embedding-only", Text: TextUnsupported},
+		{ID: "image-only", Text: TextUnsupported},
+		{ID: "listed-only"},
+		{ID: "malformed"},
+		{ID: "metadata-unknown"},
+		{ID: "repeated"},
+		{ID: "responses", Text: TextSupported},
+		{ID: "text-modalities"},
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("model capabilities = %#v, want %#v", got, want)
+	}
+}
+
+func TestListModelsUsesCodexVisibilityForExactStandardCatalogIDs(t *testing.T) {
+	for _, extended := range []string{"supported", "unavailable"} {
+		t.Run(extended, func(t *testing.T) {
+			var catalogRequests atomic.Int32
+			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/v1/models" || r.Header.Get("Authorization") != "Bearer "+api {
+					t.Error("catalog or visibility request used a different endpoint or key")
+				}
+				if r.URL.RawQuery == "" {
+					io.WriteString(w, `{"data":[{"id":"legacy"},{"id":"alias"},{"id":"conflicting"},{"id":"already-explicit","supported_endpoints":["/responses"]}]}`)
+					return
+				}
+				catalogRequests.Add(1)
+				if r.URL.RawQuery != "client_version=cpa" {
+					t.Error("unexpected catalog extension query")
+				}
+				if extended == "unavailable" {
+					http.Error(w, "optional extension is unavailable", http.StatusNotFound)
+					return
+				}
+				io.WriteString(w, `{"models":[{"slug":"alias","visibility":"hide"},{"slug":"not-listed","visibility":"list"},{"slug":"conflicting","visibility":"hide"},{"slug":"conflicting","visibility":"list"}]}`)
+			}))
+			defer server.Close()
+			got, err := (Client{HTTP: server.Client()}).ListModels(t.Context(), Profile{BaseURL: server.URL + "/v1", Key: api})
+			want := []Model{
+				{ID: "alias", CodexHidden: extended == "supported"},
+				{ID: "already-explicit", Text: TextSupported},
+				{ID: "conflicting"},
+				{ID: "legacy"},
+			}
+			if err != nil || !slices.Equal(got, want) || catalogRequests.Load() != 1 {
+				t.Fatalf("model catalog = %#v, error %v", got, err)
+			}
+		})
 	}
 }
 

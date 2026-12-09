@@ -93,7 +93,7 @@ void *kdTUNListen(const char *requirement) {
                     }
                     int fd = xpc_dictionary_dup_fd(message, "lease");
                     if (fd >= 0) {
-                        accepted = fcntl(fd, F_SETFD, FD_CLOEXEC) != -1 && kdTUNEnqueue(fd, uid);
+                        accepted = fcntl(fd, F_SETFD, FD_CLOEXEC) != -1 && kdTUNEnqueue(fd, uid, xpc_connection_get_pid(sender));
                         if (!accepted) close(fd);
                     }
                 }

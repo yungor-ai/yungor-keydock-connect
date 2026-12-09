@@ -56,16 +56,16 @@ func TestDarwinStaleRegistrationOnlyReservesIdleLease(t *testing.T) {
 	legacy := []string{"--tun-daemon"}
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	if err := serveRegisteredDarwinService(ctx, legacy, "", []byte(darwinSystemProxyRequest), func() error {
+	if err := serveRegisteredDarwinService(ctx, legacy, "", systemProxyLeaseRequest(32001, 2, 3), func() error {
 		t.Fatal("stale registration was allowed to set network preferences")
 		return nil
-	}, ""); err == nil {
+	}, "", darwinProxyPeer{}); err == nil {
 		t.Fatal("old registration started an operation")
 	}
 	if err := serveRegisteredDarwinService(ctx, []string{"--tun-daemon", connect.Version()}, "", []byte(darwinRegisterRequest), func() error {
 		t.Fatal("current registration was eligible for removal")
 		return nil
-	}, ""); err == nil {
+	}, "", darwinProxyPeer{}); err == nil {
 		t.Fatal("current registration granted a migration lease")
 	}
 	ready := make(chan struct{})
@@ -74,7 +74,7 @@ func TestDarwinStaleRegistrationOnlyReservesIdleLease(t *testing.T) {
 		done <- serveRegisteredDarwinService(ctx, legacy, "", []byte(darwinRegisterRequest), func() error {
 			close(ready)
 			return nil
-		}, "")
+		}, "", darwinProxyPeer{})
 	}()
 	select {
 	case <-ready:

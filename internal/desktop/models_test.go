@@ -14,26 +14,121 @@ import (
 	"github.com/yungor-ai/yungor-keydock-connect/internal/connect"
 )
 
-func TestModelSelectionSavesWithGatewayOffline(t *testing.T) {
+func modelCatalog(ids ...string) []connect.Model {
+	models := make([]connect.Model, 0, len(ids))
+	for _, id := range ids {
+		models = append(models, connect.Model{ID: id})
+	}
+	return models
+}
+
+func modelOptionIDs(options []ModelOption) []string {
+	ids := make([]string, 0, len(options))
+	for _, option := range options {
+		ids = append(ids, option.ID)
+	}
+	return ids
+}
+
+func TestExplicitlyIncompatibleModelsAreSkippedAndCannotBeSaved(t *testing.T) {
 	c, _ := deviceTest(t)
 	if err := c.Connect(t.Context(), address, enrollmentKey, nil); err != nil {
 		t.Fatal(err)
 	}
-	c.ops.ListModels = func(_ context.Context, p connect.Profile) ([]string, error) {
-		if p != assigned {
-			t.Fatal("model catalog was fetched for the wrong profile")
-		}
-		return []string{"alternative", assigned.Model}, nil
+	c.ops.ListModels = func(context.Context, connect.Profile) ([]connect.Model, error) {
+		return []connect.Model{
+			{ID: "non-text", Text: connect.TextUnsupported},
+			{ID: "hidden", CodexHidden: true},
+			{ID: "legacy-id-only"},
+			{ID: "responses-text", Text: connect.TextSupported},
+		}, nil
 	}
 	if err := c.RefreshModels(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	before := c.State()
-	if before.AssignedModel != assigned.Model || !slices.Equal(before.ModelOptions, []string{assigned.Model, "alternative"}) {
+	if !slices.Equal(modelOptionIDs(before.ModelOptions), []string{assigned.Model, "legacy-id-only", "responses-text"}) ||
+		!strings.Contains(before.ModelOptions[1].Label, "文本能力待验证") ||
+		before.ModelChecks[0].Status != "unsupported" || before.ModelChecks[1].Status != "hidden" {
+		t.Fatalf("unexpected options or model checks: %+v", before)
+	}
+	var calls []string
+	c.ops.TestModel = func(_ context.Context, profile connect.Profile) error {
+		calls = append(calls, profile.Model)
+		if profile.Model == "legacy-id-only" {
+			return modelCheckHTTPError(http.StatusNotFound)
+		}
+		return nil
+	}
+	if err := c.CheckModels(t.Context(), nil); err != nil {
+		t.Fatal(err)
+	}
+	after := c.State()
+	if !slices.Equal(calls, []string{"legacy-id-only", "responses-text"}) ||
+		after.ModelChecks[0].Status != "unsupported" || after.ModelChecks[1].Status != "hidden" ||
+		after.ModelChecks[2].Status != "undetermined" || after.ModelChecks[3].Status != "ok" {
+		t.Fatalf("calls %v, checks %+v", calls, after.ModelChecks)
+	}
+	c.ops.SetModel = c.ops.Apply
+	for _, id := range []string{"non-text", "hidden"} {
+		if err := c.SelectModel(t.Context(), id); err == nil {
+			t.Fatalf("saved excluded model %q", id)
+		}
+	}
+	if err := c.SelectModel(t.Context(), "legacy-id-only"); err != nil || c.State().Model != "legacy-id-only" {
+		t.Fatalf("ID-only model could not be saved: %v", err)
+	}
+}
+
+func TestDefaultModelProvenanceSurvivesStorageAndLegacyRecords(t *testing.T) {
+	for _, tc := range []struct {
+		name, label string
+		source      connect.ModelSource
+	}{
+		{name: "server", source: connect.ModelSourceServer, label: "管理员默认"},
+		{name: "fallback", source: connect.ModelSourceFallback, label: "客户端兼容默认"},
+		{name: "legacy", label: "默认来源未记录"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, proxy := deviceTest(t)
+			profile := assigned
+			profile.ModelSource = tc.source
+			if err := c.saveEnrollment(enrollment{Profile: profile, ServerURL: address, DeviceKey: enrollmentKey}); err != nil {
+				t.Fatal(err)
+			}
+			reopened, err := NewController(c.home, c.stateDir, proxy, c.ops, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := reopened.State()
+			if got.Model != assigned.Model || (got.AssignedModel != "") != (tc.source == connect.ModelSourceServer) ||
+				len(got.ModelOptions) != 1 || !strings.Contains(got.ModelOptions[0].Label, tc.label) {
+				t.Fatalf("unexpected model provenance: %+v", got)
+			}
+		})
+	}
+}
+
+func TestModelSelectionSavesWithGatewayOffline(t *testing.T) {
+	c, _ := deviceTest(t)
+	if err := c.Connect(t.Context(), address, enrollmentKey, nil); err != nil {
+		t.Fatal(err)
+	}
+	c.ops.ListModels = func(_ context.Context, p connect.Profile) ([]connect.Model, error) {
+		if p != assigned {
+			t.Fatal("model catalog was fetched for the wrong profile")
+		}
+		return modelCatalog("alternative", assigned.Model), nil
+	}
+	if err := c.RefreshModels(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	before := c.State()
+	if before.AssignedModel != assigned.Model || !slices.Equal(modelOptionIDs(before.ModelOptions), []string{assigned.Model, "alternative"}) {
 		t.Fatal("unexpected model options or assigned default")
 	}
 
-	c.ops.ListModels = func(context.Context, connect.Profile) ([]string, error) {
+	c.ops.ListModels = func(context.Context, connect.Profile) ([]connect.Model, error) {
 		return nil, errors.New("gateway offline")
 	}
 	if err := c.RefreshModels(t.Context()); err == nil {
@@ -47,7 +142,7 @@ func TestModelSelectionSavesWithGatewayOffline(t *testing.T) {
 		t.Fatal("saving a local model called the gateway")
 		return nil
 	}
-	c.ops.ListModels = func(context.Context, connect.Profile) ([]string, error) {
+	c.ops.ListModels = func(context.Context, connect.Profile) ([]connect.Model, error) {
 		t.Fatal("saving a local model refreshed the catalog")
 		return nil, nil
 	}
@@ -57,7 +152,7 @@ func TestModelSelectionSavesWithGatewayOffline(t *testing.T) {
 	}
 	after := c.State()
 	if !after.Configured || after.Model != "alternative" || after.AssignedModel != assigned.Model || after.ModelOptionsError == "" ||
-		!slices.Equal(after.ModelOptions, []string{assigned.Model, "alternative"}) {
+		!slices.Equal(modelOptionIDs(after.ModelOptions), []string{assigned.Model, "alternative"}) {
 		t.Fatal("local selection or cached catalog was lost while offline")
 	}
 }
@@ -68,10 +163,10 @@ func TestCatalogRefreshDoesNotBlockLocalSave(t *testing.T) {
 		t.Fatal(err)
 	}
 	loading, finish := make(chan struct{}), make(chan struct{})
-	c.ops.ListModels = func(context.Context, connect.Profile) ([]string, error) {
+	c.ops.ListModels = func(context.Context, connect.Profile) ([]connect.Model, error) {
 		close(loading)
 		<-finish
-		return []string{"alternative"}, nil
+		return modelCatalog("alternative"), nil
 	}
 	result := make(chan error, 1)
 	go func() { result <- c.RefreshModels(t.Context()) }()
@@ -94,10 +189,10 @@ func TestCatalogRefreshDiscardsResultForReplacedEnrollment(t *testing.T) {
 	}
 	before := c.State().ModelEnrollment
 	loading, finish := make(chan struct{}), make(chan struct{})
-	c.ops.ListModels = func(context.Context, connect.Profile) ([]string, error) {
+	c.ops.ListModels = func(context.Context, connect.Profile) ([]connect.Model, error) {
 		close(loading)
 		<-finish
-		return []string{"expired-catalog-option"}, nil
+		return modelCatalog("expired-catalog-option"), nil
 	}
 	result := make(chan error, 1)
 	go func() { result <- c.RefreshModels(t.Context()) }()
@@ -113,7 +208,7 @@ func TestCatalogRefreshDiscardsResultForReplacedEnrollment(t *testing.T) {
 		t.Fatal(err)
 	}
 	after := c.State()
-	if after.ModelEnrollment == before || slices.Contains(after.ModelOptions, "expired-catalog-option") {
+	if after.ModelEnrollment == before || slices.Contains(modelOptionIDs(after.ModelOptions), "expired-catalog-option") {
 		t.Fatal("a catalog request from the old enrollment changed the new options")
 	}
 }
@@ -125,7 +220,7 @@ func (e modelCheckHTTPError) HTTPStatus() int { return int(e) }
 
 func setTestCatalog(t *testing.T, c *Controller, models ...string) {
 	t.Helper()
-	c.ops.ListModels = func(context.Context, connect.Profile) ([]string, error) { return models, nil }
+	c.ops.ListModels = func(context.Context, connect.Profile) ([]connect.Model, error) { return modelCatalog(models...), nil }
 	if err := c.RefreshModels(t.Context()); err != nil {
 		t.Fatal(err)
 	}
@@ -197,7 +292,7 @@ func TestCheckModelsUsesOnlyCurrentGatewayCatalog(t *testing.T) {
 		t.Fatalf("tested %v, reported %v; wanted %v", calls, running, catalog)
 	}
 	state := c.State()
-	want := []string{"ok", "limited", "failed", "failed"}
+	want := []string{"ok", "limited", "failed", "undetermined"}
 	for i, check := range state.ModelChecks {
 		if check.Status != want[i] || check.CheckedAt.IsZero() || check.Message == "" || strings.Contains(check.Message, assigned.Key) {
 			t.Fatalf("unexpected model status: %+v", check)
@@ -207,7 +302,7 @@ func TestCheckModelsUsesOnlyCurrentGatewayCatalog(t *testing.T) {
 	if err != nil || !bytes.Equal(after, before) || state.ModelChecksRunning || state.Model != assigned.Model {
 		t.Fatal("model checks changed saved credentials or the default model")
 	}
-	c.ops.ListModels = func(context.Context, connect.Profile) ([]string, error) {
+	c.ops.ListModels = func(context.Context, connect.Profile) ([]connect.Model, error) {
 		return nil, errors.New("gateway offline")
 	}
 	if err := c.RefreshModels(t.Context()); err == nil || !slices.Equal(c.State().ModelChecks, state.ModelChecks) {

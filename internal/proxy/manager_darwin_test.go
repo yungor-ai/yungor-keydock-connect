@@ -56,8 +56,21 @@ func TestDarwinLocalPortCollision(t *testing.T) {
 	}
 	t.Cleanup(func() { listener.Close() })
 	m := New(t.TempDir(), "unused")
-	if err := m.startLocal(context.Background(), "", nil, listener.Addr().(*net.TCPAddr).Port); err == nil {
-		t.Fatal("started on a port owned by a different process")
+	port := listener.Addr().(*net.TCPAddr).Port
+	if own, foreign := darwinListenerOwnership(t.Context(), os.Getpid(), port); own || foreign {
+		t.Fatal("claimed or misidentified the launching core's partially bound TCP listener")
+	}
+	if own, foreign := darwinListenerOwnership(t.Context(), os.Getppid(), port); own || !foreign {
+		t.Fatal("failed to find the live unrelated listener")
+	}
+	destination := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: port}
+	outboundUDP, err := net.DialUDP("udp4", nil, destination)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer outboundUDP.Close()
+	if ownsDarwinListener(t.Context(), os.Getpid(), port) {
+		t.Fatal("counted a different connected UDP socket's remote port as local ownership")
 	}
 	if m.Active() || m.ProxyAddress() != "" {
 		t.Fatal("published an address without a managed listener")
@@ -159,14 +172,30 @@ func TestDarwinLocalProxyLifecycle(t *testing.T) {
 	if m.Active() || m.ProxyAddress() != "" {
 		t.Fatal("temporary diagnostic left a proxy active")
 	}
-	port, err := loopbackPort()
+	occupiedTCP, occupiedUDP, err := reserveLoopbackPort(0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := m.startLocal(ctx, server.URL+"/sub", tlsConfig, port); err != nil {
-		t.Fatalf("start: %v", err)
+	t.Cleanup(func() {
+		occupiedTCP.Close()
+		occupiedUDP.Close()
+	})
+	occupied := occupiedTCP.Addr().(*net.TCPAddr).Port
+	if err := m.startLocal(ctx, server.URL+"/sub", tlsConfig, occupied); err != nil {
+		t.Fatalf("start with occupied preferred port: %v", err)
 	}
+	port := m.active.Load().profile.port
 	address := fmt.Sprintf("127.0.0.1:%d", port)
+	if port == occupied {
+		t.Fatalf("reused unrelated listener %s", address)
+	}
+	peer := darwinProxyPeer{pid: os.Getpid(), uid: uint32(os.Getuid())}
+	worker := m.active.Load()
+	if !peer.ownsCoreListener(ctx, port, worker.cmd.Process.Pid, worker.corePID) ||
+		peer.ownsCoreListener(ctx, occupied, worker.cmd.Process.Pid, worker.corePID) ||
+		(darwinProxyPeer{pid: worker.corePID, uid: peer.uid}).ownsCoreListener(ctx, port, worker.cmd.Process.Pid, worker.corePID) {
+		t.Fatal("daemon listener ownership did not match the port and authenticated app ancestry")
+	}
 	check := func() {
 		t.Helper()
 		if m.ActiveMode() != ModeLocal || m.ProxyAddress() != address {
@@ -209,6 +238,19 @@ func TestDarwinLocalProxyLifecycle(t *testing.T) {
 		t.Fatalf("stopping the local proxy did not release the listener: %v", err)
 	}
 	listener.Close()
+}
+
+func TestDarwinTUNRefreshValidationNeedsNoLoopbackPort(t *testing.T) {
+	core := os.Getenv("KEYDOCK_TEST_CORE")
+	if core == "" {
+		t.Skip("set KEYDOCK_TEST_CORE to the packaged native proxy core")
+	}
+	body := []byte(peerSubscription(1))
+	profile := localProfile{body: body}
+	manager := New(t.TempDir(), core)
+	if err := manager.validateLocalProfile(t.Context(), profile); err != nil {
+		t.Fatalf("TUN subscription validation tried to allocate or required a local listener: %v", err)
+	}
 }
 
 func TestDarwinProxyStopsWhenItsAppIsKilled(t *testing.T) {

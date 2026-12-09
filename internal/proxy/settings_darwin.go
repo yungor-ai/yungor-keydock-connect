@@ -17,18 +17,18 @@ import (
 
 var errNoDarwinProxyService = errors.New("没有可设置系统代理的活动 IPv4 网络，请连接 Wi-Fi 或以太网后重试")
 
-func updateDarwinSystemProxy(enabled bool) error {
+func updateDarwinSystemProxy(port int) error {
 	var enable C.int
-	if enabled {
+	if port > 0 {
 		enable = 1
 	}
 	// Another writer can briefly own the preferences lock (or change the
 	// preferences signature between the read and lock). Use a fresh session.
 	var detail C.int
-	status := C.kdSystemProxyUpdate(enable, localPort, &detail)
+	status := C.kdSystemProxyUpdate(enable, C.int(port), &detail)
 	for deadline := time.Now().Add(2 * time.Second); status == 2 && time.Now().Before(deadline); {
 		time.Sleep(50 * time.Millisecond)
-		status = C.kdSystemProxyUpdate(enable, localPort, &detail)
+		status = C.kdSystemProxyUpdate(enable, C.int(port), &detail)
 	}
 	message := ""
 	switch status {
@@ -53,9 +53,13 @@ func updateDarwinSystemProxy(enabled bool) error {
 	return errors.New(message)
 }
 
-func runDarwinSystemProxy(ctx context.Context, ready func() error) (result error) {
-	defer func() { result = errors.Join(result, updateDarwinSystemProxy(false)) }()
-	if err := updateDarwinSystemProxy(true); err != nil {
+func runDarwinSystemProxy(ctx context.Context, port int, ready func() error, ownsListener func() bool) (result error) {
+	lostListener := errors.New("网络后台服务无法确认本机代理监听地址")
+	if !ownsListener() {
+		return lostListener
+	}
+	defer func() { result = errors.Join(result, updateDarwinSystemProxy(0)) }()
+	if err := updateDarwinSystemProxy(port); err != nil {
 		return err
 	}
 	if err := ready(); err != nil {
@@ -68,9 +72,15 @@ func runDarwinSystemProxy(ctx context.Context, ready func() error) (result error
 		case <-ctx.Done():
 			return nil
 		case <-ticker.C:
+			if !ownsListener() {
+				if err := ctx.Err(); err != nil {
+					return nil
+				}
+				return lostListener
+			}
 			// Restore the previous service on disconnect and follow the new
 			// primary IPv4 service when a Wi-Fi or Ethernet link is ready.
-			if err := updateDarwinSystemProxy(true); err != nil && !errors.Is(err, errNoDarwinProxyService) {
+			if err := updateDarwinSystemProxy(port); err != nil && !errors.Is(err, errNoDarwinProxyService) {
 				return err
 			}
 		}

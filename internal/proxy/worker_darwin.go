@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -28,6 +29,7 @@ var workerFailures = [...]string{
 	"内置代理核心校验失败，请重新安装",
 	"内置离线分流数据校验失败，请重新安装",
 	"macOS 无法启动内置代理核心",
+	"无法分配本机代理端口",
 }
 
 // RunWorker is the private subprocess entry point. It starts only the
@@ -44,7 +46,7 @@ func RunWorker(args []string) (bool, error) {
 		return true, errors.New("无效的本机代理进程参数")
 	}
 	port, err := strconv.Atoi(args[2])
-	if err != nil || port < 1 || port > 65535 {
+	if err != nil || port < 0 || port > 65535 {
 		return true, errors.New("无效的本机代理端口")
 	}
 	purpose := args[3]
@@ -76,10 +78,6 @@ func runDarwinCore(ctx context.Context, bundled string, port int, purpose string
 	if err != nil {
 		return errors.New("无法读取本机代理配置")
 	}
-	cfg, err := buildRoutingProfile(body, port, purpose == "test", ModeLocal)
-	if err != nil {
-		return err
-	}
 	fail := func(code int) error {
 		_, _ = fmt.Fprintln(os.Stdout, -code)
 		return errors.New(workerFailures[code])
@@ -98,6 +96,29 @@ func runDarwinCore(ctx context.Context, bundled string, port int, purpose string
 			return fail(3)
 		}
 	}
+	var tcp *net.TCPListener
+	var udp *net.UDPConn
+	if purpose != "validate" {
+		tcp, udp, err = reserveLoopbackPort(port)
+		for attempt := 0; err != nil && attempt < 8; attempt++ {
+			tcp, udp, err = reserveLoopbackPort(0)
+		}
+		if err != nil {
+			return fail(5)
+		}
+		defer tcp.Close()
+		defer udp.Close()
+		port = tcp.Addr().(*net.TCPAddr).Port
+	}
+	var cfg []byte
+	if port == 0 {
+		cfg, err = buildDarwinTUNProfile(body, "")
+	} else {
+		cfg, err = buildRoutingProfile(body, port, purpose == "test", ModeLocal)
+	}
+	if err != nil {
+		return err
+	}
 	args := []string{"-d", dir, "-f", "-"}
 	if purpose == "validate" {
 		args = append(args, "-t")
@@ -106,10 +127,16 @@ func runDarwinCore(ctx context.Context, bundled string, port int, purpose string
 	cmd.Dir = dir
 	cmd.Env = []string{"HOME=" + dir, "TMPDIR=" + dir}
 	cmd.Stdin = bytes.NewReader(cfg)
+	// Mihomo opens the sockets itself. Hold both reservations until the
+	// verified binary and configuration are ready for immediate handoff.
+	if tcp != nil {
+		tcp.Close()
+		udp.Close()
+	}
 	if err = cmd.Start(); err != nil {
 		return fail(4)
 	}
-	if _, err = fmt.Fprintln(os.Stdout, cmd.Process.Pid, filepath.Base(dir)); err != nil {
+	if _, err = fmt.Fprintln(os.Stdout, cmd.Process.Pid, port, filepath.Base(dir)); err != nil {
 		_ = cmd.Process.Kill()
 		_ = cmd.Wait()
 		return errors.New("无法确认本机代理进程启动")

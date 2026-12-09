@@ -43,7 +43,7 @@ static NSString *const reopenNotification = @"ai.yungor.keydock-connect.reopen";
 @property NSString *assignedModel;
 @property NSString *activeModel;
 @property NSString *pendingModel;
-@property NSArray<NSString *> *modelOptions;
+@property NSArray<NSDictionary *> *modelOptions;
 @property NSString *modelOptionsError;
 @property unsigned long long modelEnrollment;
 @property NSInteger modelRefreshes;
@@ -553,7 +553,7 @@ static NSGridView *checkGrid(NSArray<NSArray<NSView *> *> *checks, NSUInteger st
     self.modelCheckButton = [self button:@"检测全部" action:@selector(toggleModelChecks:)];
     self.modelCheckButton.accessibilityIdentifier = @"keydock.model-check-run";
     self.modelCheckButton.toolTip = @"用当前设备授权依次测试网关列出的模型";
-    NSTextField *help = wrappedLabel(@"使用当前设备授权验证模型的文本调用。检测会产生少量模型用量。", 12, muted());
+    NSTextField *help = wrappedLabel(@"检测当前服务器的 Responses 文本调用。已排除的模型会跳过，其余检测会产生少量用量。", 12, muted());
 
     self.modelChecks = @[];
     self.modelCheckTimeParser = [NSISO8601DateFormatter new];
@@ -570,7 +570,7 @@ static NSGridView *checkGrid(NSArray<NSArray<NSView *> *> *checks, NSUInteger st
     self.modelCheckTable.columnAutoresizingStyle = NSTableViewFirstColumnOnlyAutoresizingStyle;
     NSArray<NSString *> *keys = @[@"model", @"status", @"time"];
     NSArray<NSString *> *titles = @[@"模型", @"状态", @"检测时间"];
-    NSArray<NSNumber *> *widths = @[@230, @88, @116];
+    NSArray<NSNumber *> *widths = @[@204, @114, @116];
     for (NSUInteger index = 0; index < keys.count; index++) {
         NSTableColumn *column = [[NSTableColumn alloc] initWithIdentifier:keys[index]];
         column.title = titles[index];
@@ -632,9 +632,12 @@ static NSGridView *checkGrid(NSArray<NSArray<NSView *> *> *checks, NSUInteger st
     }
     NSString *status = check[@"Status"];
     if ([status isEqualToString:@"running"]) return @"检测中";
-    if ([status isEqualToString:@"ok"]) return @"可调用";
+    if ([status isEqualToString:@"ok"]) return @"文本调用成功";
     if ([status isEqualToString:@"limited"]) return @"调用受限";
-    if ([status isEqualToString:@"failed"]) return @"暂不可用";
+    if ([status isEqualToString:@"failed"]) return @"文本检测失败";
+    if ([status isEqualToString:@"unsupported"]) return @"不支持文本检测";
+    if ([status isEqualToString:@"hidden"]) return @"网关隐藏";
+    if ([status isEqualToString:@"undetermined"]) return @"文本能力待确认";
     return @"待验证";
 }
 
@@ -651,8 +654,11 @@ static NSGridView *checkGrid(NSArray<NSArray<NSView *> *> *checks, NSUInteger st
 
 - (void)renderModelCheckButton {
     self.modelCheckButton.title = self.modelChecksRunning ? @"停止检测" : @"检测全部";
+    BOOL hasProbe = [self.modelChecks indexOfObjectPassingTest:^BOOL(NSDictionary *row, NSUInteger idx, BOOL *stop) {
+        return ![row[@"Status"] isEqualToString:@"unsupported"] && ![row[@"Status"] isEqualToString:@"hidden"];
+    }] != NSNotFound;
     self.modelCheckButton.enabled = self.modelChecksRunning ? !self.modelChecksStopping && !self.quitting :
-        self.paired && !self.busy && !self.quitting && self.modelRefreshes == 0 && self.modelChecks.count > 0;
+        self.paired && !self.busy && !self.quitting && self.modelRefreshes == 0 && hasProbe;
 }
 
 - (void)stopModelChecks {
@@ -809,7 +815,7 @@ static NSGridView *checkGrid(NSArray<NSArray<NSView *> *> *checks, NSUInteger st
     self.checkSummary.textColor = color;
 }
 
-- (void)updateModels:(NSArray<NSString *> *)options active:(NSString *)active assigned:(NSString *)assigned
+- (void)updateModels:(NSArray<NSDictionary *> *)options active:(NSString *)active assigned:(NSString *)assigned
                 error:(NSString *)error enrollment:(unsigned long long)enrollment {
     BOOL enrollmentChanged = self.modelEnrollment != enrollment;
     BOOL modelDetailsCollapsed = NO;
@@ -830,23 +836,18 @@ static NSGridView *checkGrid(NSArray<NSArray<NSView *> *> *checks, NSUInteger st
     self.assignedModel = assigned;
     self.modelOptionsError = error;
     if (enrollmentChanged || activeChanged || assignmentChanged || listChanged) {
-        NSArray<NSString *> *choices = options;
-        if (self.pendingModel && ![options containsObject:self.pendingModel]) {
-            choices = [options arrayByAddingObject:self.pendingModel];
-        }
         [self.modelPicker removeAllItems];
-        if (choices.count == 0) [self.modelPicker addItemWithTitle:@"暂无可选模型"];
-        for (NSString *model in choices) {
-            [self.modelPicker addItemWithTitle:model];
-            self.modelPicker.lastItem.representedObject = model;
+        [self.modelPicker addItemWithTitle:options.count ? @"选择模型" : @"暂无可选模型"];
+        for (NSDictionary *option in options) {
+            [self.modelPicker addItemWithTitle:option[@"Label"]];
+            self.modelPicker.lastItem.representedObject = option[@"ID"];
         }
-        NSInteger defaultIndex = [self.modelPicker indexOfItemWithRepresentedObject:assigned];
-        if (defaultIndex >= 0) {
-            [self.modelPicker itemAtIndex:defaultIndex].title = [assigned stringByAppendingString:@"（服务端默认）"];
+        if (self.pendingModel && [self.modelPicker indexOfItemWithRepresentedObject:self.pendingModel] < 0) {
+            self.pendingModel = nil;
         }
         NSInteger selectedIndex = [self.modelPicker indexOfItemWithRepresentedObject:self.pendingModel ?: active];
-        if (selectedIndex < 0) selectedIndex = defaultIndex;
-        if (selectedIndex >= 0) [self.modelPicker selectItemAtIndex:selectedIndex];
+        if (selectedIndex < 0) selectedIndex = [self.modelPicker indexOfItemWithRepresentedObject:assigned];
+        [self.modelPicker selectItemAtIndex:MAX(0, selectedIndex)];
     }
     [self renderModels];
     if (modelDetailsCollapsed) [self updateKeyViewLoop];
@@ -855,7 +856,7 @@ static NSGridView *checkGrid(NSArray<NSArray<NSView *> *> *checks, NSUInteger st
 - (void)renderModels {
     NSString *selection = self.modelPicker.selectedItem.representedObject;
     BOOL idle = self.paired && !self.busy && !self.quitting;
-    self.modelPicker.enabled = idle && (self.modelOptions.count > 0 || self.pendingModel.length > 0);
+    self.modelPicker.enabled = idle && self.modelOptions.count > 0;
     self.refreshModelsButton.enabled = idle && self.modelRefreshes == 0;
     self.saveModelButton.enabled = self.modelPicker.enabled && selection.length > 0;
     self.modelCheckOpenButton.enabled = self.paired && !self.quitting && (!self.busy || self.modelChecksRunning);
@@ -879,12 +880,7 @@ static NSGridView *checkGrid(NSArray<NSArray<NSView *> *> *checks, NSUInteger st
 }
 
 - (void)modelChanged:(id)sender {
-    NSString *previous = self.pendingModel;
     self.pendingModel = self.modelPicker.selectedItem.representedObject;
-    if (previous && ![previous isEqualToString:self.pendingModel] && ![self.modelOptions containsObject:previous]) {
-        NSInteger index = [self.modelPicker indexOfItemWithRepresentedObject:previous];
-        if (index >= 0) [self.modelPicker removeItemAtIndex:index];
-    }
     [self showNotice:@"" failure:NO inField:self.modelNotice];
     [self renderModels];
 }
@@ -1136,7 +1132,7 @@ void kdSetState(const char *server, const char *device, const char *account, con
         NSString *active = str(activeModel), *assigned = str(assignedModel), *listError = str(modelOptionsError);
         NSData *optionsData = [str(modelOptions) dataUsingEncoding:NSUTF8StringEncoding];
         id decodedOptions = [NSJSONSerialization JSONObjectWithData:optionsData options:0 error:NULL];
-        NSArray<NSString *> *options = [decodedOptions isKindOfClass:NSArray.class] ? decodedOptions : @[];
+        NSArray<NSDictionary *> *options = [decodedOptions isKindOfClass:NSArray.class] ? decodedOptions : @[];
         dispatch_async(dispatch_get_main_queue(), ^{
             if (ui.quitting) return;
             if (initialServer) {

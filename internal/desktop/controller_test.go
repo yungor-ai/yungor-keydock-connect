@@ -55,7 +55,7 @@ func (p *fixtureProxy) Refresh(_ context.Context, s string) error {
 
 var assigned = connect.Profile{
 	DeviceName: "合成设备", AccountUsername: "fixture-account", Key: "model-test-key",
-	BaseURL: "https://model.example.test/v1", Model: "model-test", SubscriptionURL: "https://ss.example.test/sub/test-private",
+	BaseURL: "https://model.example.test/v1", Model: "model-test", ModelSource: connect.ModelSourceServer, SubscriptionURL: "https://ss.example.test/sub/test-private",
 }
 
 const address = "https://keydock.example.test"

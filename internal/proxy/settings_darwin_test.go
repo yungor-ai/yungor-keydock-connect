@@ -5,6 +5,7 @@ package proxy
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -54,7 +55,7 @@ func TestDarwinSystemProxyPreferencesLifecycle(t *testing.T) {
 	}
 	before := read()
 	t.Cleanup(func() {
-		if err := updateDarwinSystemProxy(false); err != nil {
+		if err := updateDarwinSystemProxy(0); err != nil {
 			t.Error(err)
 		}
 		await(func(state []byte) bool { return bytes.Equal(state, before) })
@@ -77,10 +78,18 @@ func TestDarwinSystemProxyPreferencesLifecycle(t *testing.T) {
 			}
 			_ = client.SetDeadline(time.Now().Add(20 * time.Second))
 			done := make(chan error, 1)
+			port, err := loopbackPort()
+			if err != nil {
+				t.Fatal(err)
+			}
 			go func() {
 				defer server.Close()
-				err := serveDarwinTUNLease(t.Context(), server, func(ctx context.Context, body []byte, serverURL string, ready func() error) error {
-					return runDarwinNetworkService(ctx, "", body, ready, serverURL)
+				err := serveDarwinTUNLease(t.Context(), server, func(ctx context.Context, body []byte, _ string, ready func() error) error {
+					requested, _, _, err := parseSystemProxyLease(body)
+					if err != nil {
+						return err
+					}
+					return runDarwinSystemProxy(ctx, requested, ready, func() bool { return true })
 				})
 				finishDarwinTUNLease(server, err)
 				done <- err
@@ -91,7 +100,7 @@ func TestDarwinSystemProxyPreferencesLifecycle(t *testing.T) {
 			if err := writeTUNFrame(client, nil); err != nil {
 				t.Fatal(err)
 			}
-			if err := writeTUNFrame(client, []byte(darwinSystemProxyRequest)); err != nil {
+			if err := writeTUNFrame(client, systemProxyLeaseRequest(port, 2, 3)); err != nil {
 				t.Fatal(err)
 			}
 			if err := readTUNReply(client); err != nil {
@@ -99,7 +108,7 @@ func TestDarwinSystemProxyPreferencesLifecycle(t *testing.T) {
 			}
 			await(func(state []byte) bool {
 				for _, scheme := range []string{"HTTP", "HTTPS", "SOCKS"} {
-					for _, suffix := range []string{"Enable : 1", "Port : 17890", "Proxy : 127.0.0.1"} {
+					for _, suffix := range []string{"Enable : 1", fmt.Sprintf("Port : %d", port), "Proxy : 127.0.0.1"} {
 						if !strings.Contains(string(state), scheme+suffix+"\n") {
 							return false
 						}

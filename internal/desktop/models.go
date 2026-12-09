@@ -7,26 +7,75 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"slices"
+	"strings"
 	"time"
+
+	"github.com/yungor-ai/yungor-keydock-connect/internal/connect"
 )
 
 type ModelCheck struct {
 	Model, Status, Message string
 	CheckedAt              time.Time
+	Text                   connect.TextCapability
+	CodexHidden            bool
 }
 
-func modelChoices(assigned, current string, catalog []string) []string {
-	var choices []string
-	if assigned != "" {
-		choices = append(choices, assigned)
+func (check ModelCheck) eligible() bool {
+	return !check.CodexHidden && check.Text != connect.TextUnsupported
+}
+
+type ModelOption struct {
+	ID, Label string
+}
+
+func defaultModelLabel(source connect.ModelSource) string {
+	switch source {
+	case connect.ModelSourceServer:
+		return "管理员默认"
+	case connect.ModelSourceFallback:
+		return "客户端兼容默认"
+	default:
+		return "默认来源未记录"
 	}
-	if current != "" && current != assigned {
-		choices = append(choices, current)
+}
+
+func modelChoices(profile connect.Profile, current string, checks []ModelCheck) []ModelOption {
+	var choices []ModelOption
+	add := func(check ModelCheck) {
+		if check.Model == "" || !check.eligible() {
+			return
+		}
+		var details []string
+		if check.Model == profile.Model {
+			details = append(details, defaultModelLabel(profile.ModelSource))
+		}
+		if check.Text == connect.TextUnknown && check.Status != "ok" {
+			details = append(details, "文本能力待验证")
+		}
+		label := check.Model
+		if len(details) != 0 {
+			label += "（" + strings.Join(details, "，") + "）"
+		}
+		choices = append(choices, ModelOption{ID: check.Model, Label: label})
 	}
-	return append(choices, slices.DeleteFunc(catalog, func(model string) bool {
-		return model == assigned || model == current
-	})...)
+	find := func(id string) ModelCheck {
+		for _, check := range checks {
+			if check.Model == id {
+				return check
+			}
+		}
+		return ModelCheck{Model: id}
+	}
+	add(find(profile.Model))
+	if current != profile.Model {
+		add(find(current))
+	}
+	for _, check := range checks {
+		if check.Model != profile.Model && check.Model != current {
+			add(check)
+		}
+	}
+	return choices
 }
 
 // RefreshModels loads suggestions independently of access checks or local saves.
@@ -52,11 +101,17 @@ func (c *Controller) RefreshModels(ctx context.Context) error {
 			c.modelCatalog, c.modelCatalogError = models, ""
 			checks := make(map[string]*ModelCheck, len(models))
 			for _, model := range models {
-				check := c.modelChecks[model]
-				if check == nil {
-					check = &ModelCheck{Model: model, Status: "pending"}
+				check := c.modelChecks[model.ID]
+				if check == nil || check.Text != model.Text || check.CodexHidden != model.CodexHidden {
+					check = &ModelCheck{Model: model.ID, Text: model.Text, CodexHidden: model.CodexHidden, Status: "pending"}
+					switch {
+					case model.Text == connect.TextUnsupported:
+						check.Status, check.Message = "unsupported", "网关声明该模型不支持 Responses 文本调用，已跳过检测"
+					case model.CodexHidden:
+						check.Status, check.Message = "hidden", "网关将该模型从 Codex 模型选择中隐藏，已跳过检测"
+					}
 				}
-				checks[model] = check
+				checks[model.ID] = check
 			}
 			c.modelChecks = checks
 		}
@@ -71,9 +126,9 @@ func (c *Controller) modelCheckSnapshot() []ModelCheck {
 	}
 	checks := make([]ModelCheck, 0, len(c.modelCatalog))
 	for _, model := range c.modelCatalog {
-		check := c.modelChecks[model]
+		check := c.modelChecks[model.ID]
 		if check == c.modelChecking {
-			checks = append(checks, ModelCheck{Model: model, Status: "running"})
+			checks = append(checks, ModelCheck{Model: model.ID, Text: check.Text, Status: "running"})
 		} else {
 			checks = append(checks, *check)
 		}
@@ -103,7 +158,13 @@ func (c *Controller) CheckModels(ctx context.Context, report func()) error {
 	}
 	checks := make([]*ModelCheck, 0, len(c.modelCatalog))
 	for _, model := range c.modelCatalog {
-		checks = append(checks, c.modelChecks[model])
+		if check := c.modelChecks[model.ID]; check.eligible() {
+			checks = append(checks, check)
+		}
+	}
+	if len(checks) == 0 {
+		c.mu.Unlock()
+		return errors.New("网关列表中没有可进行文本检测的模型")
 	}
 	enrollment := c.modelEnrollment
 	ctx, cancel := context.WithCancel(ctx)
@@ -172,10 +233,8 @@ func modelCheckResult(err error) (status, message string) {
 			return "limited", "当前设备无调用权限（HTTP 403）"
 		case http.StatusTooManyRequests:
 			return "limited", "网关限流或额度受限（HTTP 429）"
-		case http.StatusBadRequest:
-			return "failed", "网关拒绝文本检测（HTTP 400）"
-		case http.StatusNotFound:
-			return "failed", "网关未找到模型或接口（HTTP 404）"
+		case http.StatusBadRequest, http.StatusNotFound, http.StatusMethodNotAllowed, http.StatusUnprocessableEntity:
+			return "undetermined", fmt.Sprintf("网关拒绝本次文本检测，无法确认 Responses 文本能力（HTTP %d）", code)
 		}
 		if code >= 100 && code <= 599 {
 			return "failed", fmt.Sprintf("网关返回 HTTP %d", code)
@@ -189,7 +248,10 @@ func modelCheckResult(err error) (status, message string) {
 	if errors.As(err, &requestError) {
 		return "failed", "无法连接模型网关，请检查网络和 TLS 证书"
 	}
-	return "failed", "模型调用失败或未返回完整文本"
+	if errors.Is(err, connect.ErrNoCompletion) {
+		return "undetermined", "本次检测未收到完整文本，无法确认 Responses 文本能力"
+	}
+	return "failed", "本次模型文本检测失败"
 }
 
 // SelectModel saves a local preference using the active enrollment. Model
@@ -202,9 +264,14 @@ func (c *Controller) SelectModel(ctx context.Context, model string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	p := c.snapshot()
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	p := c.device
 	if p.ServerURL == "" || p.DeviceKey == "" {
 		return errors.New("请先完成设备接入")
+	}
+	if check := c.modelChecks[model]; check != nil && !check.eligible() {
+		return errors.New("此模型已被网关排除在 Codex 默认选项之外")
 	}
 	return c.ops.SetModel(c.home, c.stateDir, p.BaseURL, model, p.Key)
 }

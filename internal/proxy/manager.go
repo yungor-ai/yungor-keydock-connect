@@ -46,7 +46,6 @@ func (m *Manager) ActiveMode() Mode {
 // Mihomo's mixed listener needs the same port for TCP and UDP. Windows
 // can reserve a port range for one transport independently of the other.
 func loopbackPort() (int, error) {
-	loopback := net.IPv4(127, 0, 0, 1)
 	var lastErr error
 	for attempt := range 32 {
 		port := 0
@@ -56,22 +55,32 @@ func loopbackPort() (int, error) {
 		if attempt >= 8 {
 			port = 20000 + rand.IntN(49152-20000)
 		}
-		udp, err := net.ListenUDP("udp4", &net.UDPAddr{IP: loopback, Port: port})
+		tcp, udp, err := reserveLoopbackPort(port)
 		if err != nil {
 			lastErr = err
 			continue
 		}
-		port = udp.LocalAddr().(*net.UDPAddr).Port
-		tcp, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: loopback, Port: port})
-		udp.Close()
-		if err != nil {
-			lastErr = err
-			continue
-		}
+		port = tcp.Addr().(*net.TCPAddr).Port
 		tcp.Close()
+		udp.Close()
 		return port, nil
 	}
 	return 0, fmt.Errorf("无法分配本机代理端口：%w", lastErr)
+}
+
+func reserveLoopbackPort(port int) (*net.TCPListener, *net.UDPConn, error) {
+	loopback := net.IPv4(127, 0, 0, 1)
+	udp, err := net.ListenUDP("udp4", &net.UDPAddr{IP: loopback, Port: port})
+	if err != nil {
+		return nil, nil, err
+	}
+	port = udp.LocalAddr().(*net.UDPAddr).Port
+	tcp, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: loopback, Port: port})
+	if err != nil {
+		udp.Close()
+		return nil, nil, err
+	}
+	return tcp, udp, nil
 }
 
 // SetDiagnostics attaches the app log before the manager starts any operations.

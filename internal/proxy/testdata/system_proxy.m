@@ -10,7 +10,11 @@ int main(void) {
             @"ProxyAutoConfigEnable": @1, @"ProxyAutoConfigURLString": @"https://example.invalid/proxy.pac",
             @"ExceptionsList": @[@"*.office.test"]
         };
-        NSDictionary *owned = ownedFields(17890);
+        NSNumber *port = @43827;
+        NSDictionary *owned = ownedFieldsForReceipt(@{@"port": port});
+        if (![owned[@"HTTPPort"] isEqual:port] || ![owned[@"HTTPSPort"] isEqual:port] || ![owned[@"SOCKSPort"] isEqual:port]) return 7;
+        if (![ownedFieldsForReceipt(@{})[@"HTTPPort"] isEqual:@17890]) return 8;
+        if (ownedFieldsForReceipt(@{@"port": @0}) || ownedFieldsForReceipt(@{@"port": @"43827"})) return 9;
         NSDictionary *receipt = priorFields(prior, owned);
         NSMutableDictionary *current = [prior mutableCopy];
         [current addEntriesFromDictionary:owned];

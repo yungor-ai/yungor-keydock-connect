@@ -36,17 +36,9 @@ func (ui *nativeWindow) renderModelChoices(previous desktop.State) {
 	}
 	labels := []string{placeholder}
 	ui.shownModels = []string{""}
-	for _, model := range ui.state.ModelOptions {
-		label := model
-		if model == ui.state.AssignedModel {
-			label += "（管理员默认）"
-		}
-		labels = append(labels, label)
-		ui.shownModels = append(ui.shownModels, model)
-	}
-	if selected != "" && selected != ui.state.Model && !slices.Contains(ui.shownModels, selected) {
-		labels = append(labels, selected+"（待保存）")
-		ui.shownModels = append(ui.shownModels, selected)
+	for _, option := range ui.state.ModelOptions {
+		labels = append(labels, option.Label)
+		ui.shownModels = append(ui.shownModels, option.ID)
 	}
 	index := slices.Index(ui.shownModels, selected)
 	if index <= 0 {
@@ -111,7 +103,7 @@ func (ui *nativeWindow) enableModelControls() {
 			popup.check.SetEnabled(ui.cancel != nil && !ui.quitting && !popup.stopping)
 		} else {
 			popup.check.SetText("检测全部")
-			popup.check.SetEnabled(idle && ui.modelListCancel == nil && len(popup.rows.rows) > 0)
+			popup.check.SetEnabled(idle && ui.modelListCancel == nil && ui.state.ModelChecksAvailable)
 		}
 	}
 }
@@ -206,11 +198,17 @@ func modelCheckStatus(status string) string {
 	case "running":
 		return "检测中"
 	case "ok":
-		return "可调用"
+		return "文本调用成功"
 	case "limited":
 		return "调用受限"
 	case "failed":
-		return "暂不可用"
+		return "文本检测失败"
+	case "unsupported":
+		return "不支持文本检测"
+	case "hidden":
+		return "网关隐藏"
+	case "undetermined":
+		return "文本能力待确认"
 	default:
 		return "待验证"
 	}
@@ -231,14 +229,14 @@ func (ui *nativeWindow) showModelCheckDialog() {
 		Layout: d.VBox{Margins: d.Margins{Left: 16, Top: 14, Right: 16, Bottom: 14}, Spacing: 8},
 		Children: []d.Widget{
 			d.Label{Text: "文本调用检测", Font: uiFont(13, true), TextColor: ui.colors.ink},
-			d.TextLabel{Text: "只检测当前已接入服务器公布的模型。检测会产生少量模型用量。",
+			d.TextLabel{Text: "检测当前服务器的 Responses 文本调用。已排除的模型会跳过，其余检测会产生少量用量。",
 				NoPrefix: true, TextColor: ui.colors.muted, MinSize: d.Size{Width: 350}},
 			note(&popup.empty),
 			d.TableView{AssignTo: &popup.table, Model: &popup.rows,
 				Accessibility: d.Accessibility{Name: "模型文本调用检测结果"}, NotSortableByHeaderClick: true,
 				MinSize: d.Size{Height: 175}, LastColumnStretched: true,
 				Columns: []d.TableViewColumn{
-					{Title: "模型", Width: 215}, {Title: "状态", Width: 84}, {Title: "检测时间", Width: 112},
+					{Title: "模型", Width: 215}, {Title: "状态", Width: 118}, {Title: "检测时间", Width: 112},
 				}},
 			note(&popup.detail),
 			note(&popup.notice),

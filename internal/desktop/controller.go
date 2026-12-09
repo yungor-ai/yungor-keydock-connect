@@ -41,7 +41,7 @@ type Backend struct {
 	Protect, Unprotect func([]byte) ([]byte, error)
 	Fetch              func(context.Context, string, string) (connect.DeviceConfig, error)
 	TestModel          func(context.Context, connect.Profile) error
-	ListModels         func(context.Context, connect.Profile) ([]string, error)
+	ListModels         func(context.Context, connect.Profile) ([]connect.Model, error)
 }
 
 func SystemBackend(stateDir string) Backend {
@@ -74,7 +74,7 @@ type Controller struct {
 	checkedAt           time.Time
 	refreshFailed       bool
 	networkChanged      chan struct{}
-	modelCatalog        []string
+	modelCatalog        []connect.Model
 	modelCatalogError   string
 	modelCatalogRequest uint64
 	modelEnrollment     uint64
@@ -86,10 +86,10 @@ type Controller struct {
 type State struct {
 	ServerURL, Device, Account, Model, Base, ProxyAddress string
 	AssignedModel, ModelOptionsError                      string
-	ModelOptions                                          []string
+	ModelOptions                                          []ModelOption
 	ModelEnrollment                                       uint64
 	ModelChecks                                           []ModelCheck
-	ModelChecksRunning                                    bool
+	ModelChecksRunning, ModelChecksAvailable              bool
 	Paired, Configured, Restorable, Proxy, Subscription   bool
 	ProxyMode                                             proxy.Mode
 	SubscriptionCheckedAt                                 time.Time
@@ -148,7 +148,7 @@ func (c *Controller) ActiveProxyMode() proxy.Mode { return c.proxy.ActiveMode() 
 func (c *Controller) State() State {
 	c.mu.RLock()
 	p, checkedAt, refreshFailed := c.device, c.checkedAt, c.refreshFailed
-	catalog, listErr, modelEnrollment := slices.Clone(c.modelCatalog), c.modelCatalogError, c.modelEnrollment
+	listErr, modelEnrollment := c.modelCatalogError, c.modelEnrollment
 	modelChecks, modelChecksRunning := c.modelCheckSnapshot(), c.cancelModelChecks != nil
 	c.mu.RUnlock()
 	// One backend read replaces the separate MatchingModel and Configured
@@ -174,9 +174,13 @@ func (c *Controller) State() State {
 		account = p.AccountUsername
 	}
 	mode := c.ActiveProxyMode()
+	var assignedModel string
+	if p.ModelSource == connect.ModelSourceServer {
+		assignedModel = p.Model
+	}
 	return State{ServerURL: p.ServerURL, Device: p.DeviceName, Account: account, Model: displayModel, Base: p.BaseURL, Paired: paired,
-		Configured: model != "", AssignedModel: p.Model, ModelOptions: modelChoices(p.Model, model, catalog),
-		ModelOptionsError: listErr, ModelEnrollment: modelEnrollment, ModelChecks: modelChecks, ModelChecksRunning: modelChecksRunning,
+		Configured: model != "", AssignedModel: assignedModel, ModelOptions: modelChoices(p.Profile, model, modelChecks),
+		ModelOptionsError: listErr, ModelEnrollment: modelEnrollment, ModelChecks: modelChecks, ModelChecksRunning: modelChecksRunning, ModelChecksAvailable: slices.ContainsFunc(modelChecks, ModelCheck.eligible),
 		Restorable: restorable, Proxy: mode != "", Subscription: p.SubscriptionURL != "",
 		ProxyMode: mode, ProxyAddress: c.ProxyAddress(), SubscriptionCheckedAt: checkedAt, SubscriptionUpdatedAt: p.SubscriptionUpdatedAt, SubscriptionRefreshFailed: refreshFailed}
 }
@@ -332,7 +336,7 @@ func (c *Controller) checkAccess(ctx context.Context, setup *accessSetup, report
 	} else {
 		message := "本机默认模型：" + activeModel
 		if activeModel != p.Model {
-			message += "（管理员默认：" + p.Model + "）"
+			message += "（" + defaultModelLabel(p.ModelSource) + "：" + p.Model + "）"
 		}
 		p.Model = activeModel
 		check("codex", "ok", message, nil)

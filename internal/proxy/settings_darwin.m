@@ -96,10 +96,19 @@ static SCNetworkProtocolRef copyProxyProtocol(SCPreferencesRef prefs, NSString *
     return proxy;
 }
 
-static BOOL restoreReceipt(SCPreferencesRef prefs, NSDictionary *receipt, NSDictionary *owned) {
+static NSDictionary *ownedFieldsForReceipt(NSDictionary *receipt) {
+    NSNumber *recordedPort = receipt[@"port"];
+    // Connect versions with a fixed listener did not record the port.
+    if (!recordedPort) return ownedFields(17890);
+    if (![recordedPort isKindOfClass:NSNumber.class] || recordedPort.integerValue < 1 || recordedPort.integerValue > 65535) return nil;
+    return ownedFields(recordedPort.intValue);
+}
+
+static BOOL restoreReceipt(SCPreferencesRef prefs, NSDictionary *receipt) {
     NSString *serviceID = receipt[@"service"];
     NSDictionary *prior = receipt[@"prior"];
-    if (![serviceID isKindOfClass:NSString.class] || ![prior isKindOfClass:NSDictionary.class]) return NO;
+    NSDictionary *owned = ownedFieldsForReceipt(receipt);
+    if (![serviceID isKindOfClass:NSString.class] || ![prior isKindOfClass:NSDictionary.class] || !owned) return NO;
     SCNetworkProtocolRef proxy = copyProxyProtocol(prefs, serviceID);
     if (proxy) {
         NSDictionary *current = (__bridge NSDictionary *)SCNetworkProtocolGetConfiguration(proxy) ?: @{};
@@ -116,13 +125,14 @@ static BOOL restoreReceipt(SCPreferencesRef prefs, NSDictionary *receipt, NSDict
         && SCPreferencesRemoveValue(prefs, receiptKey) && SCPreferencesCommitChanges(prefs);
 }
 
-static BOOL installReceipt(SCPreferencesRef prefs, NSString *serviceID, NSDictionary *owned) {
+static BOOL installReceipt(SCPreferencesRef prefs, NSString *serviceID, int port) {
+    NSDictionary *owned = ownedFields(port);
     SCNetworkProtocolRef proxy = copyProxyProtocol(prefs, serviceID);
     if (!proxy) return NO;
     NSDictionary *current = (__bridge NSDictionary *)SCNetworkProtocolGetConfiguration(proxy) ?: @{};
     NSMutableDictionary *next = [current mutableCopy];
     [next addEntriesFromDictionary:owned];
-    NSDictionary *receipt = @{@"service": serviceID, @"prior": priorFields(current, owned)};
+    NSDictionary *receipt = @{@"service": serviceID, @"port": @(port), @"prior": priorFields(current, owned)};
     BOOL ok = SCNetworkProtocolGetEnabled(proxy)
         && SCPreferencesSetValue(prefs, receiptKey, (__bridge CFDictionaryRef)receipt)
         && SCNetworkProtocolSetConfiguration(proxy, (__bridge CFDictionaryRef)next)
@@ -131,8 +141,8 @@ static BOOL installReceipt(SCPreferencesRef prefs, NSString *serviceID, NSDictio
     return ok;
 }
 
-// Called only by the signed, privileged daemon. No network settings or ports
-// are accepted from the IPC peer. Errors are returned to the GUI as stages.
+// Called only by the signed, privileged daemon after listener ownership is verified.
+// A restore uses the recorded port regardless of the new session's port.
 int kdSystemProxyUpdate(int enable, int port, int *detail) {
     @autoreleasepool {
         *detail = kSCStatusOK;
@@ -159,12 +169,11 @@ int kdSystemProxyUpdate(int enable, int port, int *detail) {
             SCPreferencesSynchronize(prefs);
             receipt = (__bridge NSDictionary *)SCPreferencesGetValue(prefs, receiptKey);
             active = enable ? primaryService(prefs) : nil;
-            NSDictionary *owned = ownedFields(port);
-            if (receipt && ![active isEqual:receipt[@"service"]] && !restoreReceipt(prefs, receipt, owned)) {
+            if (receipt && ![active isEqual:receipt[@"service"]] && !restoreReceipt(prefs, receipt)) {
                 result = 3;
             } else if (enable && !active) {
                 result = 1;
-            } else if (active && ![active isEqual:receipt[@"service"]] && !installReceipt(prefs, active, owned)) {
+            } else if (active && ![active isEqual:receipt[@"service"]] && !installReceipt(prefs, active, port)) {
                 result = 4;
             }
             if (result == 3 || result == 4) *detail = SCError();

@@ -23,6 +23,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -32,8 +33,8 @@ import (
 )
 
 type tunRequest struct {
-	fd  int
-	uid C.uid_t
+	fd int
+	darwinProxyPeer
 }
 
 var (
@@ -45,14 +46,14 @@ var (
 )
 
 //export kdTUNEnqueue
-func kdTUNEnqueue(fd C.int, uid C.uid_t) C.bool {
+func kdTUNEnqueue(fd C.int, uid C.uid_t, pid C.pid_t) C.bool {
 	tunRequestsMu.Lock()
 	defer tunRequestsMu.Unlock()
 	if tunServiceRetiring {
 		return false
 	}
 	select {
-	case tunRequests <- tunRequest{fd: int(fd), uid: uid}:
+	case tunRequests <- tunRequest{fd: int(fd), darwinProxyPeer: darwinProxyPeer{uid: uint32(uid), pid: int(pid)}}:
 		return true
 	default:
 		return false
@@ -136,7 +137,7 @@ func runDarwinTUNService() error {
 	defer C.kdTUNStopListening(listener)
 	// A daemon killed mid-session may have left macOS pointing at a closed
 	// listener. Restore its root-owned preferences receipt before accepting work.
-	if err := updateDarwinSystemProxy(false); err != nil {
+	if err := updateDarwinSystemProxy(0); err != nil {
 		return err
 	}
 	var lease sync.Mutex
@@ -151,7 +152,7 @@ func runDarwinTUNService() error {
 		case <-replacementCheck.C:
 			if lease.TryLock() {
 				// Retry restoration after transient settings lock / apply failures.
-				_ = updateDarwinSystemProxy(false)
+				_ = updateDarwinSystemProxy(0)
 				changed := darwinTUNExecutableChanged(executable, original)
 				lease.Unlock()
 				if changed {
@@ -182,12 +183,12 @@ func runDarwinTUNService() error {
 				defer conn.Close()
 				session, cancel := context.WithCancel(ctx)
 				defer cancel()
-				go watchTUNConsole(session, request.uid, cancel)
+				go watchTUNConsole(session, C.uid_t(request.uid), cancel)
 				err := serveDarwinTUNLease(session, conn, func(ctx context.Context, body []byte, serverURL string, ready func() error) error {
 					if darwinTUNExecutableChanged(executable, original) {
 						return errDarwinTUNRestart
 					}
-					return serveRegisteredDarwinService(ctx, os.Args[1:], corePath, body, ready, serverURL)
+					return serveRegisteredDarwinService(ctx, os.Args[1:], corePath, body, ready, serverURL, request.darwinProxyPeer)
 				})
 				// The session is free before teardown is acknowledged.
 				lease.Unlock()
@@ -206,15 +207,24 @@ func probeDarwinRegistration() int {
 	return int(C.kdTUNRequest(-1, requirement))
 }
 
-func runDarwinNetworkService(ctx context.Context, corePath string, body []byte, ready func() error, serverURL string) error {
+func runDarwinNetworkService(ctx context.Context, corePath string, body []byte, ready func() error, serverURL string, peer darwinProxyPeer) error {
 	// Clear a prior lease's retryable cleanup before another mode is admitted.
-	if err := updateDarwinSystemProxy(false); err != nil {
+	if err := updateDarwinSystemProxy(0); err != nil {
 		return err
 	}
-	if string(body) == darwinSystemProxyRequest {
-		return runDarwinSystemProxy(ctx, ready)
+	if !strings.HasPrefix(string(body), darwinSystemProxyPrefix) {
+		return runDarwinTUN(ctx, corePath, body, ready, serverURL)
 	}
-	return runDarwinTUN(ctx, corePath, body, ready, serverURL)
+	port, worker, core, err := parseSystemProxyLease(body)
+	if err != nil {
+		return err
+	}
+	verify := func() bool {
+		ctxCheck, cancel := context.WithTimeout(ctx, 3*time.Second)
+		defer cancel()
+		return peer.ownsCoreListener(ctxCheck, port, worker, core)
+	}
+	return runDarwinSystemProxy(ctx, port, ready, verify)
 }
 
 func darwinTUNExecutableChanged(path string, original os.FileInfo) bool {

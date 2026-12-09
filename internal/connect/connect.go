@@ -20,7 +20,8 @@ import (
 // must also remain compatible with the v0.1 Windows DPAPI device record.
 type Profile struct {
 	DeviceName, BaseURL, Key, Model, SubscriptionURL string
-	AccountUsername                                  string `json:",omitempty"`
+	AccountUsername                                  string      `json:",omitempty"`
+	ModelSource                                      ModelSource `json:"model_source,omitempty"`
 }
 
 // DeviceConfig pairs the assigned profile with transient connection observations.
@@ -34,6 +35,13 @@ type DeviceConfig struct {
 type Client struct{ HTTP *http.Client }
 
 const defaultModel = "gpt-6.2-sol"
+
+type ModelSource string
+
+const (
+	ModelSourceServer   ModelSource = "server"
+	ModelSourceFallback ModelSource = "fallback"
+)
 
 func valid(value string, max int) bool {
 	return value != "" && strings.TrimSpace(value) == value && len(value) <= max && utf8.ValidString(value) && strings.IndexFunc(value, unicode.IsControl) < 0
@@ -173,8 +181,9 @@ func (c Client) Fetch(ctx context.Context, serverURL, deviceKey string) (DeviceC
 	if json.Unmarshal(data, &d) != nil || d.Schema != 1 || !valid(d.Device, 1024) || !token(d.Key) || d.Key == deviceKey || len(d.Subscription) == 0 {
 		return config, invalid
 	}
+	source := ModelSourceServer
 	if d.Model == "" {
-		d.Model = defaultModel
+		d.Model, source = defaultModel, ModelSourceFallback
 	}
 	if !valid(d.Model, 200) {
 		return config, invalid
@@ -198,7 +207,7 @@ func (c Client) Fetch(ctx context.Context, serverURL, deviceKey string) (DeviceC
 	if json.Unmarshal(d.Account, &account) != nil || !valid(account, 254) || account == deviceKey || account == d.Key {
 		account = ""
 	}
-	config.Profile = Profile{DeviceName: d.Device, AccountUsername: account, BaseURL: d.Base, Key: d.Key, Model: d.Model, SubscriptionURL: sub}
+	config.Profile = Profile{DeviceName: d.Device, AccountUsername: account, BaseURL: d.Base, Key: d.Key, Model: d.Model, ModelSource: source, SubscriptionURL: sub}
 	if resp.TLS != nil {
 		config.ClockSkew = keyDockClockSkew(resp.Header.Values("Date"), sent, received, received.Sub(sent))
 	}

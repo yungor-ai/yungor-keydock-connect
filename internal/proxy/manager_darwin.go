@@ -8,7 +8,6 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
-	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -21,7 +20,7 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-const localPort = 17890
+var errDarwinProxyPortInUse = errors.New("本机代理端口已被占用")
 
 type localProfile struct {
 	port         int
@@ -35,12 +34,17 @@ type child struct {
 	systemProxy *darwinTUNLease
 	lifeline    *os.File
 	cmd         *exec.Cmd
-	started     chan int
+	started     chan localCoreStart
+	corePID     int
 	done        chan struct{}
 	waitErr     error // Set before done closes.
 	activeAt    time.Time
 	groupMu     sync.Mutex
 	reaping     bool
+}
+
+type localCoreStart struct {
+	pid, port int
 }
 
 func (m *Manager) ProxyAddress() string {
@@ -71,7 +75,7 @@ func (m *Manager) StartMode(ctx context.Context, raw string, mode Mode) error {
 		return err
 	}
 	if mode != ModeTUN {
-		return m.startDarwinProxy(ctx, raw, nil, localPort, mode)
+		return m.startDarwinProxy(ctx, raw, nil, 0, mode)
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -84,7 +88,7 @@ func (m *Manager) StartMode(ctx context.Context, raw string, mode Mode) error {
 		}
 		return errors.New("请先停用当前代理，再切换代理模式")
 	}
-	profile, err := m.loadLocalProfile(ctx, raw, nil, localPort, false)
+	profile, err := m.loadTUNProfile(ctx, raw, nil)
 	if err != nil {
 		return err
 	}
@@ -110,21 +114,6 @@ func (m *Manager) startDarwinProxy(ctx context.Context, raw string, tlsConfig *t
 		}
 		return nil
 	}
-	started := time.Now()
-	address := localAddress(port)
-	tcp, err := net.Listen("tcp4", address)
-	if err == nil {
-		udp, udpErr := net.ListenPacket("udp4", address)
-		tcp.Close()
-		if udpErr == nil {
-			udp.Close()
-		}
-		err = udpErr
-	}
-	m.logStage("proxy.local_port", started, err)
-	if err != nil {
-		return fmt.Errorf("本机代理地址 %s 无法使用，请检查端口是否已被占用", address)
-	}
 	profile, err := m.loadLocalProfile(ctx, raw, tlsConfig, port, false)
 	if err != nil {
 		return err
@@ -140,10 +129,29 @@ func (m *Manager) loadLocalProfile(ctx context.Context, raw string, tlsConfig *t
 	if err != nil {
 		return localProfile{}, err
 	}
+	if port == 0 {
+		started := time.Now()
+		port, err = loopbackPort()
+		m.logStage("proxy.local_port", started, err)
+		if err != nil {
+			return localProfile{}, err
+		}
+	}
 	started := time.Now()
 	cfg, err := buildRoutingProfile(body, port, diagnostic, ModeLocal)
 	m.logStage("proxy.profile", started, err)
 	return localProfile{port: port, body: body, config: cfg}, err
+}
+
+func (m *Manager) loadTUNProfile(ctx context.Context, raw string, tlsConfig *tls.Config) (localProfile, error) {
+	body, err := m.subscription(ctx, raw, tlsConfig)
+	if err != nil {
+		return localProfile{}, err
+	}
+	started := time.Now()
+	cfg, err := buildDarwinTUNProfile(body, "")
+	m.logStage("proxy.profile", started, err)
+	return localProfile{body: body, config: cfg}, err
 }
 
 func (m *Manager) startLocalProfileLocked(ctx context.Context, profile localProfile) error {
@@ -155,14 +163,14 @@ func (m *Manager) startLocalProfileLocked(ctx context.Context, profile localProf
 	return nil
 }
 
-// The daemon only points macOS at the fixed listener after this process has
-// verified that the bundled core owns it. Either side ending tears down both.
+// The daemon verifies the assigned listener before changing system preferences.
+// Either side ending tears down both.
 func (m *Manager) startSystemProfileLocked(ctx context.Context, profile localProfile) error {
 	p, err := m.launchLocal(ctx, profile, "run")
 	if err != nil {
 		return err
 	}
-	p.systemProxy, err = openDarwinTUN(ctx, []byte(darwinSystemProxyRequest), "")
+	p.systemProxy, err = openDarwinTUN(ctx, systemProxyLeaseRequest(p.profile.port, p.cmd.Process.Pid, p.corePID), "")
 	if err != nil {
 		return errors.Join(fmt.Errorf("未能启用系统代理，请稍后重试以连接最新版后台服务：%w", err), closeLocalChild(p))
 	}
@@ -296,7 +304,7 @@ func (m *Manager) spawnLocal(profile localProfile, purpose string) (_ *child, re
 		ready.Close()
 		return nil, errors.New("无法启动本机代理进程")
 	}
-	p := &child{mode: ModeLocal, profile: profile, lifeline: lifeline, cmd: cmd, started: make(chan int, 1), done: make(chan struct{})}
+	p := &child{mode: ModeLocal, profile: profile, lifeline: lifeline, cmd: cmd, started: make(chan localCoreStart, 1), done: make(chan struct{})}
 	var runtimeName string
 	reported := make(chan struct{})
 	go func() {
@@ -314,11 +322,11 @@ func (m *Manager) spawnLocal(profile localProfile, purpose string) (_ *child, re
 	go func() {
 		defer ready.Close()
 		defer close(reported)
-		var pid int
-		if _, err := fmt.Fscan(ready, &pid); err == nil && pid > 0 {
-			_, _ = fmt.Fscan(ready, &runtimeName)
+		var result localCoreStart
+		if _, err := fmt.Fscan(ready, &result.pid); err == nil && result.pid > 0 {
+			_, _ = fmt.Fscan(ready, &result.port, &runtimeName)
 		}
-		p.started <- pid
+		p.started <- result
 	}()
 	return p, nil
 }
@@ -395,7 +403,22 @@ func killLocalGroup(pid int) error {
 	return nil
 }
 
-func (m *Manager) launchLocal(ctx context.Context, profile localProfile, purpose string) (_ *child, result error) {
+func (m *Manager) launchLocal(ctx context.Context, profile localProfile, purpose string) (*child, error) {
+	const attempts = 3
+	for attempt := 0; attempt < attempts; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		p, err := m.launchLocalOnce(ctx, profile, purpose)
+		if !errors.Is(err, errDarwinProxyPortInUse) || attempt+1 == attempts {
+			return p, err
+		}
+		profile.port = 0
+	}
+	return nil, errDarwinProxyPortInUse
+}
+
+func (m *Manager) launchLocalOnce(ctx context.Context, profile localProfile, purpose string) (_ *child, result error) {
 	p, err := m.spawnLocal(profile, purpose)
 	if err != nil {
 		return nil, err
@@ -405,13 +428,16 @@ func (m *Manager) launchLocal(ctx context.Context, profile localProfile, purpose
 	ctx, cancel := context.WithTimeout(ctx, 12*time.Second)
 	defer cancel()
 	fail := func(err error) (*child, error) {
-		return nil, errors.Join(err, closeLocalChild(p))
+		if closeErr := closeLocalChild(p); closeErr != nil {
+			return nil, fmt.Errorf("%s，%w", err, closeErr)
+		}
+		return nil, err
 	}
-	var pid int
+	var core localCoreStart
 	select {
-	case pid = <-p.started:
-		if pid < 1 {
-			code := -pid
+	case core = <-p.started:
+		if core.pid < 1 {
+			code := -core.pid
 			if code >= len(workerFailures) {
 				code = 0
 			}
@@ -421,29 +447,100 @@ func (m *Manager) launchLocal(ctx context.Context, profile localProfile, purpose
 		return fail(ctx.Err())
 	}
 
+	if core.port < 1 || core.port > 65535 {
+		return fail(errors.New("无法确认本机代理端口"))
+	}
 	ticker := time.NewTicker(100 * time.Millisecond)
 	defer ticker.Stop()
 	for {
-		if ownsDarwinListener(ctx, pid, profile.port) {
+		owned, foreign := darwinListenerOwnership(ctx, core.pid, core.port)
+		if foreign {
+			return fail(errDarwinProxyPortInUse)
+		}
+		if owned {
+			p.corePID = core.pid
+			p.profile.port = core.port
+			p.profile.config, err = buildRoutingProfile(profile.body, core.port, purpose == "test", ModeLocal)
+			if err != nil {
+				return fail(err)
+			}
 			return p, nil
 		}
 		select {
 		case <-p.done:
+			if isDarwinPortOccupied(core.port) {
+				return fail(errDarwinProxyPortInUse)
+			}
 			return fail(errors.New("代理核心未能加载订阅分流配置"))
 		case <-ctx.Done():
-			return fail(errors.New("内置代理未能及时启动或端口已被占用"))
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) && isDarwinPortOccupied(core.port) {
+				return fail(errDarwinProxyPortInUse)
+			}
+			return fail(fmt.Errorf("内置代理未能及时启动：%w", ctx.Err()))
 		case <-ticker.C:
 		}
 	}
 }
 
-// Confirm the active listener belongs to the worker before displaying its
-// address. Simply probing a TCP port would accept an unrelated service.
+func isDarwinPortOccupied(port int) bool {
+	tcp, udp, err := reserveLoopbackPort(port)
+	if err == nil {
+		tcp.Close()
+		udp.Close()
+	}
+	return errors.Is(err, unix.EADDRINUSE)
+}
+
+type darwinProxyPeer struct {
+	pid int
+	uid uint32
+}
+
+// The signed XPC peer must own the worker that started the verified listener.
+// Both process relationships and the listening sockets are checked by the daemon.
+func (peer darwinProxyPeer) ownsCoreListener(ctx context.Context, port, worker, core int) bool {
+	childOf := func(pid, parent int) bool {
+		p, err := unix.SysctlKinfoProc("kern.proc.pid", pid)
+		return err == nil && int(p.Proc.P_pid) == pid && int(p.Eproc.Ppid) == parent && p.Eproc.Pcred.P_ruid == peer.uid
+	}
+	return peer.pid > 1 && childOf(worker, peer.pid) && childOf(core, worker) && ownsDarwinListener(ctx, core, port)
+}
+
 func ownsDarwinListener(ctx context.Context, pid, port int) bool {
-	cmd := exec.CommandContext(ctx, "/usr/sbin/lsof", "-nP", "-a", "-p", strconv.Itoa(pid),
-		"-iTCP@"+localAddress(port), "-sTCP:LISTEN", "-t")
-	out, err := cmd.Output()
-	return err == nil && strings.TrimSpace(string(out)) == strconv.Itoa(pid)
+	owned, foreign := darwinListenerOwnership(ctx, pid, port)
+	return owned && !foreign
+}
+
+func darwinListenerOwnership(ctx context.Context, pid, port int) (owned, foreign bool) {
+	pidText := strconv.Itoa(pid)
+	address := localAddress(port)
+	wildcard := "*:" + strconv.Itoa(port)
+	listener := func(protocol string, filter ...string) bool {
+		args := []string{"-nP", "-a", "-i4" + protocol + "@" + address, "-Fn"}
+		out, err := exec.CommandContext(ctx, "/usr/sbin/lsof", append(args, filter...)...).Output()
+		if err != nil {
+			return false
+		}
+		var owner string
+		found := false
+		for line := range strings.SplitSeq(string(out), "\n") {
+			switch {
+			case strings.HasPrefix(line, "p"):
+				owner = line[1:]
+			case line == "n"+address:
+				found = found || owner == pidText
+				foreign = foreign || owner != "" && owner != pidText
+			case line == "n"+wildcard:
+				foreign = foreign || owner != ""
+			}
+		}
+		// lsof may match a connected UDP socket's remote address. Only an
+		// exact local endpoint counts, and the managed core must be loopback-only.
+		return found
+	}
+	tcp := listener("TCP", "-sTCP:LISTEN")
+	udp := listener("UDP")
+	return tcp && udp, foreign
 }
 
 func closeLocalChild(p *child) error {
@@ -538,7 +635,13 @@ func (m *Manager) refresh(ctx context.Context, raw string, tlsConfig *tls.Config
 	if prior == nil {
 		return errors.New("代理已关闭，此次未更新订阅")
 	}
-	profile, err := m.loadLocalProfile(ctx, raw, tlsConfig, prior.profile.port, false)
+	var profile localProfile
+	var err error
+	if prior.mode == ModeTUN {
+		profile, err = m.loadTUNProfile(ctx, raw, tlsConfig)
+	} else {
+		profile, err = m.loadLocalProfile(ctx, raw, tlsConfig, prior.profile.port, false)
+	}
 	if err != nil {
 		return err
 	}
@@ -604,13 +707,7 @@ func (m *Manager) testConnection(ctx context.Context, raw, target string, tlsCon
 	defer cancel()
 	m.scratch.RLock()
 	defer m.scratch.RUnlock()
-	started := time.Now()
-	port, err := loopbackPort()
-	m.logStage("proxy.local_port", started, err)
-	if err != nil {
-		return err
-	}
-	profile, err := m.loadLocalProfile(ctx, raw, tlsConfig, port, true)
+	profile, err := m.loadLocalProfile(ctx, raw, tlsConfig, 0, true)
 	if err != nil {
 		return err
 	}
@@ -619,5 +716,5 @@ func (m *Manager) testConnection(ctx context.Context, raw, target string, tlsCon
 		return err
 	}
 	defer func() { result = errors.Join(result, closeLocalChild(p)) }()
-	return m.checkHTTPS(ctx, port, target, tlsConfig)
+	return m.checkHTTPS(ctx, p.profile.port, target, tlsConfig)
 }
