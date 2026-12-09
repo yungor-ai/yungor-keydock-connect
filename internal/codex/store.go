@@ -643,8 +643,12 @@ func (store storage) state(home, dir, base, key string) (string, bool, error) {
 	if err != nil {
 		return "", false, err
 	}
-	// Status checks on a fresh install must not create state files.
-	if _, err := os.Stat(filepath.Join(dir, stateName)); err != nil {
+	// KeyDock may still be selected after losing the backup. Read the live
+	// provider so the restore action can report that without creating state.
+	if _, err := os.Stat(filepath.Join(dir, stateName)); errors.Is(err, fs.ErrNotExist) {
+		cfg, err := readSnapshot(filepath.Join(home, "config.toml"))
+		return "", err == nil && selectsKeyDock(cfg), profileMismatch
+	} else if err != nil {
 		return "", false, profileMismatch
 	}
 	var model string

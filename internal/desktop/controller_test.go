@@ -572,6 +572,38 @@ func TestQuitCancelsPendingProxySwitch(t *testing.T) {
 	}
 }
 
+func TestSystemStateKeepsRestoreAvailableWithoutBackup(t *testing.T) {
+	for _, tc := range []struct {
+		name, config string
+		restorable   bool
+	}{
+		{name: "KeyDock config", config: "model_provider = 'keydock-connect'\nmodel = 'existing-model'\n", restorable: true},
+		{name: "unrelated config", config: "model_provider = 'openai'\nmodel = 'existing-model'\n"},
+		{name: "fresh install"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			stateDir := filepath.Join(t.TempDir(), "missing-state")
+			if tc.config != "" {
+				if err := os.WriteFile(filepath.Join(home, "config.toml"), []byte(tc.config), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			c, err := NewController(home, stateDir, &fixtureProxy{}, SystemBackend(stateDir), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			state := c.State()
+			if state.Configured || state.Restorable != tc.restorable {
+				t.Fatalf("configured=%v, restorable=%v, want configured=false, restorable=%v", state.Configured, state.Restorable, tc.restorable)
+			}
+			if _, err := os.Stat(stateDir); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("reading the status unexpectedly created the state directory: %v", err)
+			}
+		})
+	}
+}
+
 // A combined single-pass backend read must yield the same state as the
 // separate MatchingModel and Configured calls it replaces.
 func TestStateUsesTheCombinedBackendRead(t *testing.T) {
