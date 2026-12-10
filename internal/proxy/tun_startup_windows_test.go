@@ -74,7 +74,9 @@ func TestWindowsTUNCoreStartupFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, line := range strings.Split(string(raw), "\n") {
-		if strings.Contains(line, "失败") && strings.Contains(line, "[proxy.tun_ready]") && strings.Contains(line, "(tun_core_adapter)") {
+		// The core can report the error before or after its listener is observed.
+		startupStage := strings.Contains(line, "[proxy.core_ready]") || strings.Contains(line, "[proxy.tun_ready]")
+		if startupStage && strings.Contains(line, "失败") && strings.Contains(line, "(tun_core_adapter)") {
 			return
 		}
 	}
