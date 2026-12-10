@@ -35,13 +35,34 @@ func (m *Manager) CheckMode(mode Mode) error {
 		if err := checkProtectedTUNInstall(m.corePath); err != nil {
 			return err
 		}
-		if !windows.GetCurrentProcessToken().IsElevated() {
-			return errors.New("启用 TUN 需要管理员权限。请从托盘退出助手，在开始菜单右键 KeyDock Connect，选择「更多」→「以管理员身份运行」，并使用当前 Windows 账号")
-		}
-		return nil
+		return checkTUNPrivileges()
 	default:
 		return errors.New("无效的代理模式")
 	}
+}
+
+func checkTUNPrivileges() error {
+	elevated, err := windowsTUNProcessElevation()
+	if err != nil {
+		return tunPreflightError{tunStartupError{"tun_preflight_elevation_query", "无法确认当前进程的管理员权限。请导出诊断日志交给管理员检查。"}, err}
+	}
+	if !elevated {
+		return tunStartupError{"tun_preflight_elevation_required", "当前运行的助手没有管理员权限。请从托盘退出，再从开始菜单用当前账号以管理员身份运行 KeyDock Connect。"}
+	}
+	return nil
+}
+
+func windowsTUNProcessElevation() (bool, error) {
+	var elevated, size uint32
+	const elevationSize = uint32(unsafe.Sizeof(elevated))
+	err := windows.GetTokenInformation(windows.GetCurrentProcessToken(), windows.TokenElevation, (*byte)(unsafe.Pointer(&elevated)), elevationSize, &size)
+	if err != nil {
+		return false, err
+	}
+	if size != elevationSize {
+		return false, errors.New("invalid Windows token elevation size")
+	}
+	return elevated != 0, nil
 }
 
 func reserveTUN() (windows.Handle, error) {
@@ -56,16 +77,34 @@ func reserveTUN() (windows.Handle, error) {
 	return 0, errors.New("另一个 KeyDock Connect 实例正在使用 TUN。请先关闭该实例的 TUN")
 }
 
+const (
+	windowsManualProxy = 2
+	windowsProxyScript = 4
+)
+
 func checkTUNStart(ctx context.Context) error {
-	current, err := currentSettings()
+	flags, err := currentWindowsProxyFlags()
 	if err != nil {
+		return tunPreflightError{tunStartupError{"tun_preflight_proxy_flags", windowsProxySettingsReadFailed}, err}
+	}
+	if err := checkWindowsProxyConflict(flags); err != nil {
 		return err
 	}
-	const manualOrScript = 2 | 4
-	if current.Flags&manualOrScript != 0 {
-		return errors.New("Windows 已开启手动代理或代理设置脚本。请关闭该设置后再启用 TUN")
-	}
 	return waitForTUNIdle(ctx)
+}
+
+func checkWindowsProxyConflict(flags uint32) error {
+	const message = "Windows 已开启手动代理或代理设置脚本。请关闭该设置后再启用 TUN"
+	switch flags & (windowsManualProxy | windowsProxyScript) {
+	case windowsManualProxy:
+		return tunStartupError{"tun_preflight_manual_proxy", message}
+	case windowsProxyScript:
+		return tunStartupError{"tun_preflight_proxy_script", message}
+	case windowsManualProxy | windowsProxyScript:
+		return tunStartupError{"tun_preflight_manual_and_script", message}
+	default:
+		return nil
+	}
 }
 
 // sing-tun derives the Wintun adapter's requested GUID from its device name.

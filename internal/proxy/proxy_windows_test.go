@@ -177,7 +177,7 @@ func TestWindowsProbeUsesSubscriptionWithoutChangingWindowsSettings(t *testing.T
 	}
 	stopReadiness()
 	if healthyErr != nil {
-		report := filepath.Join(m.stateDir, "probe-report.json")
+		report := filepath.Join(m.stateDir, "probe-report.txt")
 		if log.Export(report, diagnostics.State{}) == nil {
 			if data, err := os.ReadFile(report); err == nil {
 				t.Logf("Probe diagnostics: %s", data)

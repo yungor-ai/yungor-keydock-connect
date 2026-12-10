@@ -3,10 +3,10 @@ package proxy
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -65,7 +65,7 @@ func TestWindowsTUNCoreStartupFailure(t *testing.T) {
 	if after, err := currentSettings(); err != nil || after != beforeProxy {
 		t.Fatalf("system proxy settings changed after a TUN startup failure: %v", err)
 	}
-	path := filepath.Join(t.TempDir(), "export.json")
+	path := filepath.Join(t.TempDir(), "export.txt")
 	if err := diagnostics.New(dir).Export(path, diagnostics.State{}); err != nil {
 		t.Fatal(err)
 	}
@@ -73,12 +73,8 @@ func TestWindowsTUNCoreStartupFailure(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var report struct{ Events []diagnostics.Event }
-	if err := json.Unmarshal(raw, &report); err != nil {
-		t.Fatal(err)
-	}
-	for _, event := range report.Events {
-		if event.Outcome == "failed" && event.ErrorClass == "tun_core_adapter" {
+	for _, line := range strings.Split(string(raw), "\n") {
+		if strings.Contains(line, "失败") && strings.Contains(line, "[proxy.tun_ready]") && strings.Contains(line, "(tun_core_adapter)") {
 			return
 		}
 	}

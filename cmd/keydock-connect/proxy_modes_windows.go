@@ -7,7 +7,6 @@ import (
 
 	"github.com/tailscale/walk"
 	"github.com/yungor-ai/yungor-keydock-connect/internal/proxy"
-	"golang.org/x/sys/windows"
 )
 
 const tunModeIndex = 1
@@ -71,8 +70,10 @@ func (ui *nativeWindow) renderProxy() {
 	ui.setNotice(ui.proxyHint, hint, ui.colors.muted)
 
 	tunHelp := ""
-	if ui.state.Subscription && selected == proxy.ModeTUN && selected != current && !windows.GetCurrentProcessToken().IsElevated() {
-		tunHelp = "启用 TUN 需要管理员权限。请先退出助手，再从开始菜单用当前账号以管理员身份运行。"
+	if ui.state.Subscription && selected == proxy.ModeTUN && selected != current {
+		if err := ui.controller.CheckProxyMode(selected); err != nil {
+			tunHelp = err.Error()
+		}
 	}
 	ui.setNotice(ui.tunHint, tunHelp, ui.colors.muted)
 

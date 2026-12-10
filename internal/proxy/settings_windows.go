@@ -33,14 +33,42 @@ type connList struct {
 	Options     *connOption
 }
 
-const perConnectionOption = 75
+const (
+	perConnectionOption            = 75
+	proxyFlagsUI                   = 10
+	windowsProxySettingsReadFailed = "无法读取 Windows 当前用户代理设置"
+)
 
-func currentSettings() (settings, error) {
-	opts := [3]connOption{{ID: 10}, {ID: 2}, {ID: 3}} // FLAGS_UI, PROXY_SERVER, PROXY_BYPASS
-	list := connList{Count: 3, Options: &opts[0]}
+type windowsSettingsReadError struct{ cause error }
+
+func (e windowsSettingsReadError) Error() string {
+	return windowsProxySettingsReadFailed
+}
+func (e windowsSettingsReadError) Unwrap() error { return e.cause }
+
+func queryWindowsProxyOptions(opts []connOption) error {
+	list := connList{Count: uint32(len(opts)), Options: &opts[0]}
 	list.Size = uint32(unsafe.Sizeof(list))
 	size := list.Size
-	ok, _, _ := queryOption.Call(0, perConnectionOption, uintptr(unsafe.Pointer(&list)), uintptr(unsafe.Pointer(&size)))
+	ok, _, callErr := queryOption.Call(0, perConnectionOption, uintptr(unsafe.Pointer(&list)), uintptr(unsafe.Pointer(&size)))
+	runtime.KeepAlive(&list)
+	if ok == 0 {
+		return windowsSettingsReadError{callErr}
+	}
+	return nil
+}
+
+func currentWindowsProxyFlags() (uint32, error) {
+	options := [1]connOption{{ID: proxyFlagsUI}}
+	if err := queryWindowsProxyOptions(options[:]); err != nil {
+		return 0, err
+	}
+	return uint32(options[0].Value), nil
+}
+
+func currentSettings() (settings, error) {
+	opts := [3]connOption{{ID: proxyFlagsUI}, {ID: 2}, {ID: 3}} // FLAGS_UI, PROXY_SERVER, PROXY_BYPASS
+	err := queryWindowsProxyOptions(opts[:])
 	read := func(o *connOption) string {
 		ptr := *(**uint16)(unsafe.Pointer(&o.Value))
 		if ptr == nil {
@@ -50,9 +78,8 @@ func currentSettings() (settings, error) {
 		return windows.UTF16PtrToString(ptr)
 	}
 	server, bypass := read(&opts[1]), read(&opts[2])
-	runtime.KeepAlive(&list)
-	if ok == 0 {
-		return settings{}, errors.New("无法读取 Windows 当前用户代理设置")
+	if err != nil {
+		return settings{}, err
 	}
 	return settings{Flags: uint32(opts[0].Value), Server: server, Bypass: bypass}, nil
 }

@@ -170,10 +170,12 @@ function Test-CrossPathTrayIdentity {
         [KeyDockWindowProbe]::SelectTray($alternateSink)
         $null = Wait-For 'secondary window reopened through its tray' { [KeyDockWindowProbe]::IsWindowVisible($alternateWindow) }
         [KeyDockWindowProbe]::SelectMode($alternateWindow,1)
+        # The staged process must report its launch location in both places.
+        $tunPreflight = '当前运行的程序不在 KeyDock Connect 的标准安装目录。请从托盘退出，再从开始菜单打开。尚未安装时，请到 KeyDock 的「软件下载」下载安装包。'
+        $null = Wait-For 'TUN launch location guidance in the proxy card' {
+            [KeyDockWindowProbe]::Child($alternateWindow,'label',$tunPreflight) -ne [IntPtr]::Zero
+        }
         [KeyDockWindowProbe]::ClickForModal([KeyDockWindowProbe]::Child($alternateWindow,'button','启用 TUN'))
-        # This staged executable deliberately fails TUN preflight. The
-        # download and admin instructions use the same native warning dialog.
-        $tunPreflight = '请从 KeyDock 的「软件下载」页下载 Windows 安装包，退出托盘中的助手后安装，再从开始菜单打开 KeyDock Connect'
         $tunDialog = Wait-For 'native TUN preflight warning' {
             $h = [KeyDockWindowProbe]::Window($alternate.Id,'#32770','TUN 操作未完成')
             if ($h -ne [IntPtr]::Zero -and [KeyDockWindowProbe]::IsWindowVisible($h)) { $h }
@@ -296,7 +298,7 @@ try {
         if ($h -ne [IntPtr]::Zero -and [KeyDockWindowProbe]::IsWindowVisible($h)) { $h }
     }
     $expectedName = Wait-For 'default diagnostics filename' { [KeyDockWindowProbe]::DiagnosticFileName($saveDialog) }
-    $expectedName = [IO.Path]::ChangeExtension($expectedName, 'json')
+    $expectedName = [IO.Path]::ChangeExtension($expectedName, 'txt')
     $savedNotice = '诊断日志已保存到 '
     try {
         Trace-Smoke ([KeyDockWindowProbe]::AcceptFileDialog($handle,$saveDialog))
@@ -313,19 +315,33 @@ try {
         Trace-Smoke "Diagnostic export failed in the application=$saveFailed"
         throw
     }
-    if (-not [IO.Path]::IsPathRooted($diagnosticsPath) -or [IO.Path]::GetFileName($diagnosticsPath) -ne $expectedName -or
-        -not (Test-Path -LiteralPath $diagnosticsPath -PathType Leaf) -or (Get-Item -LiteralPath $diagnosticsPath).LastWriteTimeUtc -lt $diagnosticsSaveStart) {
-        throw 'The diagnostics notice did not point to the newly exported file.'
+    if (-not [IO.Path]::IsPathRooted($diagnosticsPath)) {
+        throw 'The diagnostics notice did not include an absolute path.'
     }
-    $diagnosticJSON = Get-Content -Raw -Encoding UTF8 -LiteralPath $diagnosticsPath
-    $diagnostics = $diagnosticJSON | ConvertFrom-Json
-    $rejectedAccess = @($diagnostics.events | Where-Object {
-        $_.stage -eq 'device' -and $_.outcome -eq 'failed' -and $_.http_status -eq 401
+    $actualName = [IO.Path]::GetFileName($diagnosticsPath)
+    if ($actualName -ne $expectedName) {
+        throw "The diagnostics notice pointed to '$actualName' instead of '$expectedName'."
+    }
+    if (-not (Test-Path -LiteralPath $diagnosticsPath -PathType Leaf)) {
+        throw 'The file from the diagnostics notice was missing.'
+    }
+    if ((Get-Item -LiteralPath $diagnosticsPath).LastWriteTimeUtc -lt $diagnosticsSaveStart) {
+        throw 'The file from the diagnostics notice was older than this export.'
+    }
+    $diagnostics = Get-Content -Raw -Encoding UTF8 -LiteralPath $diagnosticsPath
+    $rejectedAccess = @($diagnostics -split '\r?\n' | Where-Object {
+        $_.Contains('[device]') -and $_.Contains('失败') -and $_.Contains('HTTP 401')
     })
-    if ($diagnostics.schema_version -ne 1 -or $diagnostics.app_version -ne $version -or $rejectedAccess.Count -eq 0) {
+    if (-not $diagnostics.StartsWith('KeyDock Connect 诊断报告') -or -not $diagnostics.Contains("应用版本：$version") -or $rejectedAccess.Count -eq 0) {
         throw 'The diagnostic export did not include the rejected device check.'
     }
-    if ($diagnosticJSON.Contains('intentionally-wrong-synthetic-key') -or $diagnosticJSON.Contains($origin.Trim())) {
+    if (-not $diagnostics.Contains('当前运行程序：%ProgramFiles%\KeyDock Connect\KeyDockConnect.exe') -or
+        -not $diagnostics.Contains('预期核心文件：%ProgramFiles%\KeyDock Connect\core\mihomo.exe（存在）') -or
+        $diagnostics -notmatch 'Program Files 本机盘符：[A-Za-z]:' -or
+        $diagnostics -notmatch '当前进程管理员权限：(已提升|未提升)') {
+        throw 'The diagnosis did not include the installed Windows executable, core and process elevation.'
+    }
+    if ($diagnostics.Contains('intentionally-wrong-synthetic-key') -or $diagnostics.Contains($origin.Trim())) {
         throw 'The diagnostic export contains the raw device key or gateway origin.'
     }
     $identityLabel = '账号 demo.user · 设备 演示工作站'

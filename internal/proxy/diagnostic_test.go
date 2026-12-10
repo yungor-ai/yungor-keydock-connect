@@ -2,7 +2,6 @@ package proxy
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"net"
 	"net/http"
@@ -48,7 +47,7 @@ func TestHTTPSProbeRecordsWhereTheTunnelFails(t *testing.T) {
 			defer server.Close()
 
 			dir := t.TempDir()
-			out := filepath.Join(dir, "report.json")
+			out := filepath.Join(dir, "report.txt")
 			log := diagnostics.New(dir)
 			m := New(dir, "")
 			m.SetDiagnostics(log)
@@ -66,25 +65,15 @@ func TestHTTPSProbeRecordsWhereTheTunnelFails(t *testing.T) {
 			if strings.Contains(string(data), private) {
 				t.Fatal("probe hostname or raw CONNECT response leaked to diagnostics")
 			}
-			var report struct {
-				Events []struct {
-					Stage      string `json:"stage"`
-					Outcome    string `json:"outcome"`
-					HTTPStatus int    `json:"http_status"`
-				} `json:"events"`
-			}
-			if err := json.Unmarshal(data, &report); err != nil {
-				t.Fatal(err)
-			}
 			var localDial, failedTunnel, failedHTTPS, connectStatus bool
-			for _, event := range report.Events {
-				localDial = localDial || (event.Stage == "proxy.test_local_dial" && event.Outcome == "ok")
-				failedTunnel = failedTunnel || (event.Stage == tc.failedStage && event.Outcome == "failed")
-				failedHTTPS = failedHTTPS || (event.Stage == "proxy.test_https" && event.Outcome == "failed")
-				connectStatus = connectStatus || (event.Stage == "proxy.test_connect" && event.HTTPStatus == tc.connectStatus)
+			for _, line := range strings.Split(string(data), "\n") {
+				localDial = localDial || (strings.Contains(line, "[proxy.test_local_dial]") && strings.Contains(line, "成功"))
+				failedTunnel = failedTunnel || (strings.Contains(line, "["+tc.failedStage+"]") && strings.Contains(line, "失败"))
+				failedHTTPS = failedHTTPS || (strings.Contains(line, "[proxy.test_https]") && strings.Contains(line, "失败"))
+				connectStatus = connectStatus || (strings.Contains(line, "[proxy.test_connect]") && strings.Contains(line, fmt.Sprintf("HTTP %d", tc.connectStatus)))
 			}
 			if !localDial || !failedTunnel || !failedHTTPS || !connectStatus {
-				t.Fatalf("missing CONNECT status or failure stage: %+v", report.Events)
+				t.Fatal("missing CONNECT status or failure stage")
 			}
 		})
 	}

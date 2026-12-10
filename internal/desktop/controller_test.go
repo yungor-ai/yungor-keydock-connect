@@ -27,6 +27,7 @@ type fixtureProxy struct {
 	refreshErr error
 	checkErr   map[proxy.Mode]error
 	startErr   map[proxy.Mode]error
+	windowsTUN []string
 	stops      int
 }
 
@@ -52,6 +53,7 @@ func (p *fixtureProxy) Refresh(_ context.Context, s string) error {
 	p.checks++
 	return p.refreshErr
 }
+func (p *fixtureProxy) WindowsTUNSupport() []string { return p.windowsTUN }
 
 var assigned = connect.Profile{
 	DeviceName: "合成设备", AccountUsername: "fixture-account", Key: "model-test-key",
@@ -240,11 +242,19 @@ func TestExportDiagnosticsAfterProxyFailure(t *testing.T) {
 	if err := c.Connect(context.Background(), address, enrollmentKey, nil); err == nil {
 		t.Fatal("expected a failed proxy test")
 	}
+	p.checkErr = map[proxy.Mode]error{proxy.ModeTUN: os.ErrNotExist}
+	if err := c.SetProxyMode(t.Context(), true, proxy.ModeTUN); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected the TUN check to fail, got %v", err)
+	}
+	p.windowsTUN = []string{
+		"当前运行程序：%ProgramFiles%\\KeyDock Connect\\KeyDockConnect.exe",
+		"当前进程管理员权限：已提升",
+	}
 	reopened, err := NewController(c.home, c.stateDir, p, c.ops, diagnostics.New(c.stateDir))
 	if err != nil {
 		t.Fatal(err)
 	}
-	path := filepath.Join(t.TempDir(), "report.json")
+	path := filepath.Join(t.TempDir(), "report.txt")
 	if err := reopened.ExportDiagnostics(path); err != nil {
 		t.Fatal(err)
 	}
@@ -257,25 +267,30 @@ func TestExportDiagnosticsAfterProxyFailure(t *testing.T) {
 			t.Fatal("diagnostics include private device data")
 		}
 	}
-	var exported struct {
-		State  diagnostics.State   `json:"state"`
-		Events []diagnostics.Event `json:"events"`
-	}
-	if err := json.Unmarshal(raw, &exported); err != nil {
-		t.Fatal(err)
-	}
-	if exported.State != (diagnostics.State{Paired: true, CodexConfigured: true, SystemProxyActive: true, SubscriptionAssigned: true, ProxyMode: string(proxy.ModeSystem)}) {
-		t.Fatalf("unexpected diagnostic state: %+v", exported.State)
-	}
-	var completed []string
-	for _, event := range exported.Events {
-		if event.Outcome != "start" {
-			completed = append(completed, event.Stage+":"+event.Outcome)
+	report := string(raw)
+	for _, expected := range []string{
+		"KeyDock Connect 诊断报告", "最近失败", "近期事件",
+		"设备接入：已接入", "Codex 配置：已配置", "代理模式：系统代理", "SS 订阅：已分配",
+		"当前进程管理员权限：已提升",
+	} {
+		if !strings.Contains(report, expected) {
+			t.Errorf("diagnostics are missing %q", expected)
 		}
 	}
-	want := []string{"device:ok", "codex:ok", "model:ok", "proxy:ok", "device:ok", "codex:ok", "model:ok", "proxy:failed"}
-	if !reflect.DeepEqual(completed, want) {
-		t.Fatalf("unexpected diagnostics: %v", completed)
+	for _, event := range []struct{ stage, detail string }{
+		{"[proxy]", "失败"},
+		{"[proxy.enable]", "TUN"},
+	} {
+		found := false
+		for _, line := range strings.Split(report, "\n") {
+			if strings.Contains(line, event.stage) && strings.Contains(line, event.detail) {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Errorf("diagnostics are missing the persisted %s event with %q", event.stage, event.detail)
+		}
 	}
 }
 
@@ -396,7 +411,7 @@ func TestUnpairedV1ProfileAndApplyFailure(t *testing.T) {
 func TestResyncExistingEnrollmentFillsAccountUsername(t *testing.T) {
 	c, p := deviceTest(t)
 	legacy := assigned
-	legacy.AccountUsername = ""
+	legacy.AccountUsername = "kd_" + strings.Repeat("a", 48)
 	if err := c.saveEnrollment(enrollment{Profile: legacy, ServerURL: address, DeviceKey: enrollmentKey}); err != nil {
 		t.Fatal(err)
 	}
@@ -412,6 +427,31 @@ func TestResyncExistingEnrollmentFillsAccountUsername(t *testing.T) {
 	}
 	if reopened.State().Account != assigned.AccountUsername {
 		t.Fatal("syncing the saved enrollment did not pick up the account username")
+	}
+}
+
+func TestSavedAccountMetadataDoesNotDisplayCredentials(t *testing.T) {
+	for _, tc := range []struct{ name, account string }{
+		{"device key", enrollmentKey},
+		{"model key", "User " + assigned.Key},
+		{"subscription URL", assigned.SubscriptionURL},
+		{"other KeyDock device key", "kdc1_" + strings.Repeat("a", 54)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, p := deviceTest(t)
+			profile := assigned
+			profile.AccountUsername = tc.account
+			if err := c.saveEnrollment(enrollment{Profile: profile, ServerURL: address, DeviceKey: enrollmentKey}); err != nil {
+				t.Fatal(err)
+			}
+			reopened, err := NewController(c.home, c.stateDir, p, c.ops, diagnostics.New(c.stateDir))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if state := reopened.State(); !state.Paired || state.Device != assigned.DeviceName || state.Account != "" {
+				t.Fatal("unsafe saved account metadata interrupted pairing or reached the UI")
+			}
+		})
 	}
 }
 

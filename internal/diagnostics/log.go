@@ -8,15 +8,15 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"math"
 	"net"
 	"os"
 	"path/filepath"
-	"runtime"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
 
-	keydockconnect "github.com/yungor-ai/yungor-keydock-connect"
 	"github.com/yungor-ai/yungor-keydock-connect/internal/atomicfile"
 )
 
@@ -27,20 +27,25 @@ const (
 )
 
 type Event struct {
-	Time       time.Time `json:"time"`
-	Stage      string    `json:"stage"`
-	Outcome    string    `json:"outcome"`
-	DurationMS int64     `json:"duration_ms"`
-	ErrorClass string    `json:"error_class,omitempty"`
-	HTTPStatus int       `json:"http_status,omitempty"`
+	Time        time.Time `json:"time"`
+	Stage       string    `json:"stage"`
+	Outcome     string    `json:"outcome"`
+	DurationMS  int64     `json:"duration_ms"`
+	ErrorClass  string    `json:"error_class,omitempty"`
+	HTTPStatus  int       `json:"http_status,omitempty"`
+	SystemError uint64    `json:"system_error,omitempty"`
+	ProxyMode   string    `json:"proxy_mode,omitempty"`
 }
 
 type State struct {
-	Paired               bool   `json:"paired"`
-	CodexConfigured      bool   `json:"codex_configured"`
-	SystemProxyActive    bool   `json:"system_proxy_active"`
-	SubscriptionAssigned bool   `json:"subscription_assigned"`
-	ProxyMode            string `json:"proxy_mode,omitempty"`
+	Paired                    bool
+	CodexConfigured           bool
+	SubscriptionAssigned      bool
+	ProxyMode                 string
+	SubscriptionCheckedAt     time.Time
+	SubscriptionUpdatedAt     time.Time
+	SubscriptionRefreshFailed bool
+	WindowsTUN                []string
 }
 
 type Log struct {
@@ -65,7 +70,7 @@ func New(stateDir string) *Log {
 		return l
 	}
 	for _, event := range saved {
-		if !validStage(event.Stage) || !validOutcome(event.Outcome) || event.Time.IsZero() || event.DurationMS < 0 {
+		if stageLabels[event.Stage] == "" || outcomeLabels[event.Outcome] == "" || event.Time.IsZero() || event.DurationMS < 0 {
 			continue
 		}
 		event.Time = event.Time.UTC()
@@ -73,6 +78,8 @@ func New(stateDir string) *Log {
 			event.ErrorClass = ""
 		}
 		event.HTTPStatus = validHTTPStatus(event.HTTPStatus)
+		event.SystemError = validSystemError(event.SystemError)
+		event.ProxyMode = eventProxyMode(event.Stage, event.ProxyMode)
 		l.append(event)
 	}
 	return l
@@ -81,7 +88,11 @@ func New(stateDir string) *Log {
 // Record retains the event in memory even if local history is temporarily unwritable.
 // The error is classified by type. Its text, request URL and response contents are never read.
 func (l *Log) Record(stage, outcome string, elapsed time.Duration, err error, httpStatus int) {
-	if l == nil || !validStage(stage) || !validOutcome(outcome) {
+	l.record(stage, outcome, elapsed, err, httpStatus, "")
+}
+
+func (l *Log) record(stage, outcome string, elapsed time.Duration, err error, httpStatus int, mode string) {
+	if l == nil || stageLabels[stage] == "" || outcomeLabels[outcome] == "" {
 		return
 	}
 	l.mu.Lock()
@@ -90,19 +101,26 @@ func (l *Log) Record(stage, outcome string, elapsed time.Duration, err error, ht
 	if httpStatus == 0 && errors.As(err, &status) {
 		httpStatus = status.HTTPStatus()
 	}
+	var errno syscall.Errno
+	errors.As(err, &errno)
 	l.append(Event{Time: time.Now().UTC(), Stage: stage, Outcome: outcome, DurationMS: max(0, elapsed.Milliseconds()),
-		ErrorClass: errorClass(err), HTTPStatus: validHTTPStatus(httpStatus)})
+		ErrorClass: errorClass(err), HTTPStatus: validHTTPStatus(httpStatus), SystemError: validSystemError(uint64(errno)), ProxyMode: eventProxyMode(stage, mode)})
 	if data, err := json.Marshal(l.events); err == nil {
 		_ = write(l.path, data)
 	}
 }
 
 func (l *Log) RecordResult(stage string, started time.Time, err error) {
+	l.RecordProxyResult(stage, started, "", err)
+}
+
+// RecordProxyResult adds the requested or previously active mode to a proxy toggle.
+func (l *Log) RecordProxyResult(stage string, started time.Time, mode string, err error) {
 	outcome := "ok"
 	if err != nil {
 		outcome = "failed"
 	}
-	l.Record(stage, outcome, time.Since(started), err, 0)
+	l.record(stage, outcome, time.Since(started), err, 0, mode)
 }
 
 func (l *Log) append(event Event) {
@@ -117,54 +135,11 @@ func (l *Log) Export(path string, state State) error {
 	l.mu.Lock()
 	events := append([]Event{}, l.events...)
 	l.mu.Unlock()
-	data, err := json.MarshalIndent(struct {
-		SchemaVersion int       `json:"schema_version"`
-		AppVersion    string    `json:"app_version"`
-		OS            string    `json:"os"`
-		Arch          string    `json:"arch"`
-		OSVersion     string    `json:"os_version,omitempty"`
-		CollectedAt   time.Time `json:"collected_at"`
-		State         State     `json:"state"`
-		Events        []Event   `json:"events"`
-	}{
-		SchemaVersion: 1,
-		AppVersion:    keydockconnect.Version(),
-		OS:            runtime.GOOS,
-		Arch:          runtime.GOARCH,
-		OSVersion:     osVersion(),
-		CollectedAt:   time.Now().UTC(),
-		State:         state,
-		Events:        events,
-	}, "", "  ")
-	if err != nil {
-		return err
-	}
-	return write(path, append(data, '\n'))
+	return write(path, []byte(renderReport(state, events, time.Now())))
 }
 
 func write(path string, data []byte) error {
 	return atomicfile.Write(path, data, 0600)
-}
-
-func validStage(value string) bool {
-	switch value {
-	case "app.start", "app.enrollment_load", "app.window", "device", "codex", "model", "proxy", "proxy.enable", "proxy.disable", "proxy.recover",
-		"codex.restore", "codex.launch", "app.shutdown", "proxy.subscription", "proxy.local_port", "proxy.profile", "proxy.core_integrity",
-		"proxy.core_data", "proxy.core_process", "proxy.core_job", "proxy.core_ready", "proxy.settings_apply", "proxy.settings_restore",
-		"proxy.worker_exit", "proxy.test_local_dial", "proxy.test_connect", "proxy.test_tls", "proxy.test_https", "proxy.subscription_refresh",
-		"proxy.tun_ready", "proxy.tun_cleanup", "proxy.refresh", "proxy.subscription_status",
-		"proxy.tun_adapter", "proxy.tun_ipv4_address", "proxy.tun_default_route", "proxy.tun_mtu", "proxy.tun_ipv4_best", "proxy.tun_ipv6_best", "proxy.tun_core_ready":
-		return true
-	}
-	return false
-}
-
-func validOutcome(value string) bool {
-	switch value {
-	case "start", "ok", "failed", "skipped":
-		return true
-	}
-	return false
 }
 
 func validHTTPStatus(value int) int {
@@ -174,20 +149,22 @@ func validHTTPStatus(value int) int {
 	return 0
 }
 
-func tunCoreClass(value string) bool {
-	switch value {
-	case "tun_core_adapter", "tun_core_interface_lookup", "tun_core_ipv4", "tun_core_dns", "tun_core_firewall", "tun_core_monitor", "tun_core_initialization":
-		return true
+func validSystemError(value uint64) uint64 {
+	if value <= math.MaxUint32 {
+		return value
 	}
-	return false
+	return 0
 }
 
 func validErrorClass(value string) bool {
-	switch value {
-	case "", "canceled", "timeout", "dns", "tls_certificate", "tls_protocol", "connection_refused", "connection_reset", "network_unreachable", "permission", "missing_file", "eof", "other":
-		return true
+	return value == "" || errorDetails[value].label != ""
+}
+
+func eventProxyMode(stage, mode string) string {
+	if (stage == "proxy.enable" || stage == "proxy.disable") && proxyModeLabels[mode] != "" {
+		return mode
 	}
-	return tunCoreClass(value)
+	return ""
 }
 
 func errorClass(err error) string {
@@ -199,11 +176,16 @@ func errorClass(err error) string {
 	var header tls.RecordHeaderError
 	var alert tls.AlertError
 	var network net.Error
-	var coreFailure interface{ DiagnosticClass() string }
-	if errors.As(err, &coreFailure) {
-		if class := coreFailure.DiagnosticClass(); tunCoreClass(class) {
-			return class
+	var classified interface{ DiagnosticClass() string }
+	var class string
+	if errors.As(err, &classified) {
+		class = classified.DiagnosticClass()
+		if !validErrorClass(class) {
+			class = ""
 		}
+	}
+	if strings.HasPrefix(class, "tun_") {
+		return class
 	}
 	switch {
 	case err == nil:
@@ -235,6 +217,9 @@ func errorClass(err error) string {
 	}
 	if kind := platformNetworkError(err); kind != "" {
 		return kind
+	}
+	if class != "" {
+		return class
 	}
 	return "other"
 }

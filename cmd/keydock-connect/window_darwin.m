@@ -1080,8 +1080,8 @@ static NSGridView *checkGrid(NSArray<NSArray<NSView *> *> *checks, NSUInteger st
     NSDateFormatter *formatter = [NSDateFormatter new];
     formatter.locale = [[NSLocale alloc] initWithLocaleIdentifier:@"en_US_POSIX"];
     formatter.dateFormat = @"yyyyMMdd-HHmmss";
-    panel.nameFieldStringValue = [NSString stringWithFormat:@"KeyDockConnect-diagnostics-%@.json", [formatter stringFromDate:NSDate.date]];
-    panel.allowedContentTypes = @[UTTypeJSON];
+    panel.nameFieldStringValue = [NSString stringWithFormat:@"KeyDockConnect-diagnostics-%@.txt", [formatter stringFromDate:NSDate.date]];
+    panel.allowedContentTypes = @[UTTypePlainText];
     panel.canCreateDirectories = YES;
     [panel beginSheetModalForWindow:self.window completionHandler:^(NSModalResponse result) {
         if (result == NSModalResponseOK) {

@@ -369,9 +369,9 @@ func (ui *nativeWindow) exportDiagnostics() {
 	// Walk's file dialog sets OFN_FILEMUSTEXIST even in save mode. Use the
 	// common dialog directly to allow a new file and confirm replacement.
 	var filename [4096]uint16
-	suggested := "KeyDockConnect-diagnostics-" + time.Now().Format("20060102-150405") + ".json"
+	suggested := "KeyDockConnect-diagnostics-" + time.Now().Format("20060102-150405") + ".txt"
 	copy(filename[:], windows.StringToUTF16(suggested))
-	filter := append(windows.StringToUTF16("JSON 文件 (*.json)"), windows.StringToUTF16("*.json")...)
+	filter := append(windows.StringToUTF16("文本文件 (*.txt)"), windows.StringToUTF16("*.txt")...)
 	filter = append(filter, 0)
 	dlg := win.OPENFILENAME{
 		HwndOwner:    ui.window.Handle(),
@@ -380,7 +380,7 @@ func (ui *nativeWindow) exportDiagnostics() {
 		LpstrFile:    &filename[0],
 		NMaxFile:     uint32(len(filename)),
 		LpstrTitle:   windows.StringToUTF16Ptr(exportDiagnosticsLabel),
-		LpstrDefExt:  windows.StringToUTF16Ptr("json"),
+		LpstrDefExt:  windows.StringToUTF16Ptr("txt"),
 		Flags:        win.OFN_EXPLORER | win.OFN_HIDEREADONLY | win.OFN_NOCHANGEDIR | win.OFN_OVERWRITEPROMPT | win.OFN_PATHMUSTEXIST,
 	}
 	dlg.LStructSize = uint32(unsafe.Sizeof(dlg))

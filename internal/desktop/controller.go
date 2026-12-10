@@ -171,7 +171,7 @@ func (c *Controller) State() State {
 	paired := p.DeviceKey != "" && p.ServerURL != ""
 	account := ""
 	if paired {
-		account = p.AccountUsername
+		account = p.AccountDisplayName(p.DeviceKey)
 	}
 	mode := c.ActiveProxyMode()
 	var assignedModel string
@@ -187,8 +187,16 @@ func (c *Controller) State() State {
 
 func (c *Controller) ExportDiagnostics(path string) error {
 	state := c.State()
-	return c.diagnostics.Export(path, diagnostics.State{Paired: state.Paired, CodexConfigured: state.Configured,
-		SystemProxyActive: state.ProxyMode == proxy.ModeSystem, ProxyMode: string(state.ProxyMode), SubscriptionAssigned: state.Subscription})
+	report := diagnostics.State{
+		Paired: state.Paired, CodexConfigured: state.Configured,
+		ProxyMode: string(state.ProxyMode), SubscriptionAssigned: state.Subscription,
+		SubscriptionCheckedAt: state.SubscriptionCheckedAt, SubscriptionUpdatedAt: state.SubscriptionUpdatedAt,
+		SubscriptionRefreshFailed: state.SubscriptionRefreshFailed,
+	}
+	if support, ok := c.proxy.(interface{ WindowsTUNSupport() []string }); ok {
+		report.WindowsTUN = support.WindowsTUNSupport()
+	}
+	return c.diagnostics.Export(path, report)
 }
 
 func (c *Controller) persist(p enrollment) error {
@@ -398,7 +406,10 @@ func proxyClockHint(skew time.Duration) string {
 	return "检测到本机时钟比 KeyDock 服务端" + direction + "了 30 秒以上。" + syncTime
 }
 
-func (c *Controller) SetProxyMode(ctx context.Context, on bool, mode proxy.Mode) error {
+// CheckProxyMode checks the prerequisites without changing the active proxy.
+func (c *Controller) CheckProxyMode(mode proxy.Mode) error { return c.proxy.CheckMode(mode) }
+
+func (c *Controller) SetProxyMode(ctx context.Context, on bool, mode proxy.Mode) (result error) {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -407,46 +418,48 @@ func (c *Controller) SetProxyMode(ctx context.Context, on bool, mode proxy.Mode)
 	}
 	defer c.operation.Unlock()
 	defer c.RecheckNetwork()
+	stage, recordedMode := "proxy.enable", mode
 	if !on {
-		return c.recordAction("proxy.disable", func() error {
-			if err := c.proxy.Stop(); err != nil {
-				return err
-			}
-			c.mu.Lock()
-			c.checkedAt, c.refreshFailed = time.Time{}, false
-			c.mu.Unlock()
-			return nil
-		})
+		stage, recordedMode = "proxy.disable", c.proxy.ActiveMode()
 	}
-	return c.recordAction("proxy.enable", func() error {
-		url := c.snapshot().SubscriptionURL
-		if url == "" {
-			return errors.New("该设备没有可用的 SS 订阅")
-		}
-		active := c.proxy.ActiveMode()
-		if active != "" {
-			if active == mode {
-				return nil
-			}
-			if err := c.proxy.CheckMode(mode); err != nil {
-				return err
-			}
-			if err := c.proxy.Stop(); err != nil {
-				return err
-			}
-		}
-		if err := c.proxy.StartMode(ctx, url, mode); err != nil {
-			// On shutdown the shell cancels the action, then closes all proxies.
-			if active != "" && ctx.Err() == nil {
-				if restoreErr := c.proxy.StartMode(ctx, url, active); restoreErr != nil {
-					return errors.Join(err, fmt.Errorf("无法恢复原代理：%w", restoreErr))
-				}
-			}
+	started := time.Now()
+	defer func() { c.diagnostics.RecordProxyResult(stage, started, string(recordedMode), result) }()
+	if !on {
+		if err := c.proxy.Stop(); err != nil {
 			return err
 		}
-		c.noteSubscriptionRefresh(false)
+		c.mu.Lock()
+		c.checkedAt, c.refreshFailed = time.Time{}, false
+		c.mu.Unlock()
 		return nil
-	})
+	}
+	url := c.snapshot().SubscriptionURL
+	if url == "" {
+		return errors.New("该设备没有可用的 SS 订阅")
+	}
+	active := c.proxy.ActiveMode()
+	if active != "" {
+		if active == mode {
+			return nil
+		}
+		if err := c.proxy.CheckMode(mode); err != nil {
+			return err
+		}
+		if err := c.proxy.Stop(); err != nil {
+			return err
+		}
+	}
+	if err := c.proxy.StartMode(ctx, url, mode); err != nil {
+		// On shutdown the shell cancels the action, then closes all proxies.
+		if active != "" && ctx.Err() == nil {
+			if restoreErr := c.proxy.StartMode(ctx, url, active); restoreErr != nil {
+				return errors.Join(err, fmt.Errorf("无法恢复原代理：%w", restoreErr))
+			}
+		}
+		return err
+	}
+	c.noteSubscriptionRefresh(false)
+	return nil
 }
 
 // RefreshSubscriptions keeps an active desktop or tray proxy current. Starting

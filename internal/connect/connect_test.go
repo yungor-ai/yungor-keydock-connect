@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -54,14 +55,15 @@ func TestFetchScopedDevice(t *testing.T) {
 	}{{"schema_version", 2}, {"model", " "}, {"model", 42}, {"api_key", ""}, {"api_key", device}, {"api_base_url", "http://example.test"}, {"subscription_url", "https://secret@example.test/private"}, {"subscription_url", 42}} {
 		expected = registration()
 		expected[entry.name] = entry.value
-		if _, err := fetch(); err == nil {
-			t.Fatal(entry.name)
+		_, err := fetch()
+		if got := diagnosticClass(err); got != "invalid_device_config" {
+			t.Errorf("%s: diagnostic class = %q, error = %v", entry.name, got, err)
 		}
 	}
 	expected = registration()
 	delete(expected, "subscription_url")
-	if _, err := fetch(); err == nil {
-		t.Fatal("omitted subscription field accepted")
+	if _, err := fetch(); diagnosticClass(err) != "invalid_device_config" {
+		t.Fatalf("missing subscription field: diagnostic class = %q, error = %v", diagnosticClass(err), err)
 	}
 }
 
@@ -72,13 +74,20 @@ func TestFetchOptionalAccountUsername(t *testing.T) {
 		want  string
 	}{
 		{name: "account", value: "demo-user", want: "demo-user"},
+		{name: "account alias with prefix", value: "kd_service", want: "kd_service"},
+		{name: "owner name", value: "测试 用户", want: "测试 用户"},
 		{name: "older server"},
 		{name: "wrong type", value: 10},
 		{name: "control character", value: "demo\nuser"},
 		{name: "surrounding spaces", value: " demo-user "},
 		{name: "oversized", value: strings.Repeat("u", 255)},
 		{name: "device key", value: device},
+		{name: "device key in name", value: "User " + device},
 		{name: "API key", value: api},
+		{name: "API key in name", value: "User " + api},
+		{name: "legacy generated username", value: "kd_" + strings.Repeat("a", 48)},
+		{name: "other device key", value: "User kdc1_" + strings.Repeat("a", 54)},
+		{name: "CLIProxyAPI key", value: "User kd_" + strings.Repeat("b", 64)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			reply := registration()
@@ -91,7 +100,7 @@ func TestFetchOptionalAccountUsername(t *testing.T) {
 			defer s.Close()
 			got, err := (Client{HTTP: s.Client()}).Fetch(t.Context(), s.URL, device)
 			if err != nil || got.AccountUsername != tc.want {
-				t.Fatalf("account username = %q, error = %v", got.AccountUsername, err)
+				t.Fatalf("unexpected account label or fetch error: %v", err)
 			}
 		})
 	}
@@ -223,6 +232,8 @@ func TestRejectsRedirectAndExcessiveResponses(t *testing.T) {
 			http.Redirect(w, r, "/private", http.StatusTemporaryRedirect)
 		case mode == "too large":
 			io.WriteString(w, strings.Repeat("x", 65<<10))
+		case mode == "bad encoding":
+			w.Write([]byte{0xff})
 		default:
 			w.WriteHeader(http.StatusUnauthorized)
 			io.WriteString(w, r.Header.Get("Authorization"))
@@ -232,10 +243,17 @@ func TestRejectsRedirectAndExcessiveResponses(t *testing.T) {
 	httpClient := s.Client()
 	httpClient.CheckRedirect = func(*http.Request, []*http.Request) error { leaked.Store(true); return nil }
 	c := Client{HTTP: httpClient}
-	for _, m := range []string{"redirect", "too large", "unauthorized"} {
+	for _, m := range []string{"redirect", "too large", "bad encoding", "unauthorized"} {
 		mode = m
-		if _, err := c.Fetch(context.Background(), s.URL, device); err == nil || strings.Contains(err.Error(), device) || strings.Contains(err.Error(), api) {
+		_, err := c.Fetch(context.Background(), s.URL, device)
+		if err == nil || strings.Contains(err.Error(), device) || strings.Contains(err.Error(), api) {
 			t.Fatal(m)
+		}
+		if m == "too large" && diagnosticClass(err) != "response_too_large" {
+			t.Fatalf("oversized response: diagnostic class = %q", diagnosticClass(err))
+		}
+		if m == "bad encoding" && diagnosticClass(err) != "invalid_response_encoding" {
+			t.Fatalf("invalid UTF-8: diagnostic class = %q", diagnosticClass(err))
 		}
 	}
 	mode = "redirect"
@@ -252,8 +270,8 @@ func TestRejectsRedirectAndExcessiveResponses(t *testing.T) {
 func TestRejectsUnsafeEntryURLs(t *testing.T) {
 	c := Client{}
 	for _, u := range []string{"http://server.invalid", "https://user:pass@server.invalid", "https://server.invalid#frag", "https://server.invalid?", "https://server.invalid?key=secret", "https://server.invalid/#"} {
-		if _, err := c.Fetch(context.Background(), u, device); err == nil {
-			t.Fatal("invalid endpoint accepted")
+		if _, err := c.Fetch(context.Background(), u, device); diagnosticClass(err) != "invalid_server_url" {
+			t.Fatalf("invalid endpoint: diagnostic class = %q, error = %v", diagnosticClass(err), err)
 		}
 	}
 }
@@ -308,6 +326,9 @@ func TestModelRequiresCompletedNonemptyGeneration(t *testing.T) {
 			err := (Client{HTTP: s.Client()}).TestModel(context.Background(), Profile{Key: api, Model: "assigned-model", BaseURL: s.URL + "/prefix/v1/"})
 			if (err == nil) != tc.success || err != nil && strings.Contains(err.Error(), api) {
 				t.Fatalf("unexpected result %v", err)
+			}
+			if !tc.success && (!errors.Is(err, ErrNoCompletion) || diagnosticClass(err) != "model_no_completion") {
+				t.Fatalf("incomplete reply: diagnostic class = %q, error = %v", diagnosticClass(err), err)
 			}
 		})
 	}
@@ -364,12 +385,36 @@ func TestModelKeepsCancellationWhileReadingResponse(t *testing.T) {
 
 type brokenStream struct{}
 
-func (brokenStream) Read([]byte) (int, error) { return 0, io.ErrUnexpectedEOF }
+func (brokenStream) Read([]byte) (int, error) {
+	return 0, fmt.Errorf("transport error containing %s: %w", api, io.ErrUnexpectedEOF)
+}
 
-// A transport failure mid-stream must be reported as an incomplete generation,
-// never mistaken for a successfully buffered final event.
-func TestCompletedStreamRejectsReadFailures(t *testing.T) {
-	if err := completedStream(brokenStream{}); err == nil {
-		t.Fatal("a read failure was treated as a completed stream")
+func diagnosticClass(err error) string {
+	var classified interface{ DiagnosticClass() string }
+	if errors.As(err, &classified) {
+		return classified.DiagnosticClass()
+	}
+	return ""
+}
+
+func TestResponseReadFailuresKeepDiagnosticCause(t *testing.T) {
+	const base = "https://fixture.example.test"
+	p := Profile{BaseURL: base, Key: api, Model: "fixture-model"}
+	client := Client{HTTP: &http.Client{Transport: modelTestTransport(func(req *http.Request) (*http.Response, error) {
+		response := &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(brokenStream{})}
+		if req.URL.Path == "/responses" {
+			response.Header = http.Header{"Content-Type": {"text/event-stream"}}
+		}
+		return response, nil
+	})}}
+	_, err := client.Fetch(t.Context(), base, device)
+	if !errors.Is(err, io.ErrUnexpectedEOF) || diagnosticClass(err) != "response_read_failed" ||
+		err.Error() != "服务响应无效或超出大小限制" {
+		t.Errorf("device reply: diagnostic class = %q, error = %v", diagnosticClass(err), err)
+	}
+	err = client.TestModel(t.Context(), p)
+	if !errors.Is(err, io.ErrUnexpectedEOF) || !errors.Is(err, ErrNoCompletion) ||
+		diagnosticClass(err) != "response_read_failed" || err.Error() != ErrNoCompletion.Error() {
+		t.Errorf("model stream: diagnostic class = %q, error = %v", diagnosticClass(err), err)
 	}
 }

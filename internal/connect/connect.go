@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strings"
 	"time"
 	"unicode"
@@ -22,6 +23,24 @@ type Profile struct {
 	DeviceName, BaseURL, Key, Model, SubscriptionURL string
 	AccountUsername                                  string      `json:",omitempty"`
 	ModelSource                                      ModelSource `json:"model_source,omitempty"`
+}
+
+// Older KeyDock servers used the generated kd_ username as the account label.
+// The longer kd_ form and kdc1_ form are model and device credentials.
+var opaqueAccountLabel = regexp.MustCompile(`^kd_[0-9a-f]{48}$|kd_[0-9a-f]{64}|kdc1_[A-Za-z0-9_-]{54}`)
+
+// AccountDisplayName also vets values loaded from existing encrypted records.
+func (p Profile) AccountDisplayName(deviceKey string) string {
+	label := p.AccountUsername
+	if !valid(label, 254) || opaqueAccountLabel.MatchString(label) {
+		return ""
+	}
+	for _, secret := range []string{deviceKey, p.Key, p.SubscriptionURL} {
+		if secret != "" && strings.Contains(label, secret) {
+			return ""
+		}
+	}
+	return label
 }
 
 // DeviceConfig pairs the assigned profile with transient connection observations.
@@ -61,7 +80,7 @@ func endpoint(raw string, allowQuery bool) (*url.URL, error) {
 	u, err := url.Parse(raw)
 	if !valid(raw, 8192) || err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil ||
 		strings.ContainsAny(raw, "#\\") || (!allowQuery && (u.RawQuery != "" || u.ForceQuery)) {
-		return nil, errors.New("请输入有效的 HTTPS 服务地址")
+		return nil, &diagnosticError{class: "invalid_server_url", message: "请输入有效的 HTTPS 服务地址"}
 	}
 	return u, nil
 }
@@ -92,6 +111,18 @@ func (e connectionError) Error() string {
 	return "无法连接服务，请检查服务地址、网络和 TLS 证书"
 }
 func (e connectionError) Unwrap() error { return e.cause }
+
+// The outer message is safe to display. Diagnostics inspect only the fixed
+// class and typed causes, without including any underlying error text.
+type diagnosticError struct {
+	class   string
+	message string
+	cause   error
+}
+
+func (e *diagnosticError) Error() string           { return e.message }
+func (e *diagnosticError) DiagnosticClass() string { return e.class }
+func (e *diagnosticError) Unwrap() error           { return e.cause }
 
 // Copy the supplied client so redirect policy cannot transfer a credential to
 // another origin or resend it at a different path on the same origin.
@@ -129,8 +160,14 @@ func (c Client) request(ctx context.Context, method string, destination *url.URL
 }
 func readLimited(r io.Reader, limit int64) ([]byte, error) {
 	data, err := io.ReadAll(io.LimitReader(r, limit+1))
-	if err != nil || int64(len(data)) > limit || !utf8.Valid(data) {
-		return nil, errors.New("服务响应无效或超出大小限制")
+	const message = "服务响应无效或超出大小限制"
+	switch {
+	case err != nil:
+		return nil, &diagnosticError{class: "response_read_failed", message: message, cause: err}
+	case int64(len(data)) > limit:
+		return nil, &diagnosticError{class: "response_too_large", message: message}
+	case !utf8.Valid(data):
+		return nil, &diagnosticError{class: "invalid_response_encoding", message: message}
 	}
 	return data, nil
 }
@@ -142,7 +179,7 @@ func (c Client) Fetch(ctx context.Context, serverURL, deviceKey string) (DeviceC
 		return config, err
 	}
 	if !token(deviceKey) {
-		return config, errors.New("设备密钥格式无效")
+		return config, &diagnosticError{class: "invalid_device_key", message: "设备密钥格式无效"}
 	}
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
@@ -177,7 +214,7 @@ func (c Client) Fetch(ctx context.Context, serverURL, deviceKey string) (DeviceC
 		Model        string          `json:"model"`
 		Subscription json.RawMessage `json:"subscription_url"`
 	}
-	invalid := errors.New("KeyDock 返回的设备配置不完整或格式不受支持")
+	invalid := &diagnosticError{class: "invalid_device_config", message: "KeyDock 返回的设备配置不完整或格式不受支持"}
 	if json.Unmarshal(data, &d) != nil || d.Schema != 1 || !valid(d.Device, 1024) || !token(d.Key) || d.Key == deviceKey || len(d.Subscription) == 0 {
 		return config, invalid
 	}
@@ -201,13 +238,11 @@ func (c Client) Fetch(ctx context.Context, serverURL, deviceKey string) (DeviceC
 			return config, invalid
 		}
 	}
-	// Older servers omit the display name. Malformed optional metadata must
-	// not prevent use of the rest of an otherwise valid device profile.
+	// Missing or malformed display metadata is optional.
 	var account string
-	if json.Unmarshal(d.Account, &account) != nil || !valid(account, 254) || account == deviceKey || account == d.Key {
-		account = ""
-	}
+	_ = json.Unmarshal(d.Account, &account)
 	config.Profile = Profile{DeviceName: d.Device, AccountUsername: account, BaseURL: d.Base, Key: d.Key, Model: d.Model, ModelSource: source, SubscriptionURL: sub}
+	config.AccountUsername = config.AccountDisplayName(deviceKey)
 	if resp.TLS != nil {
 		config.ClockSkew = keyDockClockSkew(resp.Header.Values("Date"), sent, received, received.Sub(sent))
 	}

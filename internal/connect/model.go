@@ -24,7 +24,7 @@ const (
 	modelProbeTimeout      = 45 * time.Second
 )
 
-var ErrNoCompletion = errors.New("模型服务未返回完整的文本回复")
+var ErrNoCompletion error = &diagnosticError{class: "model_no_completion", message: "模型服务未返回完整的文本回复"}
 
 type TextCapability string
 
@@ -56,7 +56,7 @@ func (c Client) ListModels(ctx context.Context, p Profile) ([]Model, error) {
 		return nil, err
 	}
 	if !token(p.Key) {
-		return nil, errors.New("模型 API 密钥格式无效")
+		return nil, &diagnosticError{class: "invalid_model_profile", message: "模型 API 密钥格式无效"}
 	}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
@@ -73,7 +73,7 @@ func (c Client) ListModels(ctx context.Context, p Profile) ([]Model, error) {
 		Data []listedModel `json:"data"`
 	}
 	if json.Unmarshal(data, &list) != nil || list.Data == nil {
-		return nil, errors.New("模型网关返回的列表格式无效")
+		return nil, &diagnosticError{class: "invalid_model_catalog", message: "模型网关返回的列表格式无效"}
 	}
 	byID := make(map[string]TextCapability, len(list.Data))
 	for _, item := range list.Data {
@@ -219,7 +219,7 @@ func (c Client) TestModel(ctx context.Context, p Profile) error {
 		return err
 	}
 	if !token(p.Key) || !valid(p.Model, 200) {
-		return errors.New("设备模型或 API 密钥格式无效")
+		return &diagnosticError{class: "invalid_model_profile", message: "设备模型或 API 密钥格式无效"}
 	}
 	payload, _ := json.Marshal(map[string]any{
 		"model":        p.Model,
@@ -264,6 +264,10 @@ func completedResponse(body io.Reader) error {
 	return nil
 }
 
+func incompleteStreamError(class string, cause error) error {
+	return &diagnosticError{class: class, message: ErrNoCompletion.Error(), cause: errors.Join(ErrNoCompletion, cause)}
+}
+
 func completedStream(body io.Reader) error {
 	limited := &io.LimitedReader{R: body, N: modelLimit + 1}
 	scanner := bufio.NewScanner(limited)
@@ -290,7 +294,10 @@ func completedStream(body io.Reader) error {
 		case "response.failed", "response.incomplete", "error":
 			return ErrNoCompletion
 		case "response.completed":
-			if limited.N == 0 || !event.Response.completed() || (!event.Response.hasText() && !hasText) {
+			if limited.N == 0 {
+				return incompleteStreamError("response_too_large", nil)
+			}
+			if !event.Response.completed() || (!event.Response.hasText() && !hasText) {
 				return ErrNoCompletion
 			}
 			completed = true
@@ -314,7 +321,10 @@ func completedStream(body io.Reader) error {
 		}
 	}
 	if err := scanner.Err(); err != nil {
-		return ErrNoCompletion
+		if errors.Is(err, bufio.ErrTooLong) {
+			return incompleteStreamError("response_too_large", err)
+		}
+		return incompleteStreamError("response_read_failed", err)
 	}
 	// A server may end the stream right after the completed event without its
 	// trailing blank separator line; that buffered event still counts.
@@ -325,6 +335,9 @@ func completedStream(body io.Reader) error {
 	}
 	if completed {
 		return nil
+	}
+	if limited.N == 0 {
+		return incompleteStreamError("response_too_large", nil)
 	}
 	return ErrNoCompletion
 }

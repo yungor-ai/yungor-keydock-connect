@@ -334,8 +334,10 @@ func kdMacAction(action C.int, first, second *C.char) {
 			err = controller.Restore()
 			message = "已恢复原 Codex 配置"
 		case C.KD_EXPORT:
-			err = controller.ExportDiagnostics(firstValue)
-			message = "已导出诊断日志"
+			if err = controller.ExportDiagnostics(firstValue); err != nil {
+				err = errors.New("无法保存诊断日志，请选择可写入的位置后重试")
+			}
+			message = "诊断日志已保存到 " + firstValue
 		}
 		if err != nil {
 			message = err.Error()

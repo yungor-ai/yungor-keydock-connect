@@ -393,8 +393,8 @@ func (m *Manager) startModeProfileLocked(ctx context.Context, cfg []byte, port i
 }
 
 func (m *Manager) startTUNLocked(ctx context.Context, cfg []byte, port int, lock windows.Handle) error {
-	if !windows.GetCurrentProcessToken().IsElevated() {
-		return errors.New("启动 TUN 需要管理员权限")
+	if err := checkTUNPrivileges(); err != nil {
+		return err
 	}
 	if err := checkTUNStart(ctx); err != nil {
 		return err
