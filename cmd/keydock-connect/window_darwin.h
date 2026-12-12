@@ -8,7 +8,8 @@ enum {
     KD_EXPORT,
     KD_RECHECK_ACCESS,
     KD_REFRESH_MODELS,
-    KD_SELECT_MODEL
+    KD_SELECT_MODEL,
+    KD_RESET_CODEX_LOGIN
 };
 
 enum {

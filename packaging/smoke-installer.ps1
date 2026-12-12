@@ -241,7 +241,7 @@ try {
         [KeyDockWindowProbe]::Child($handle,'visible-button','查看模型') -ne [IntPtr]::Zero) {
         throw 'Check details or paired-device model controls were visible on first launch.'
     }
-    foreach ($tool in @('软件下载','检查更新','打开 Codex 配置文件夹','导出诊断日志','恢复原 Codex 配置','退出接入助手')) {
+    foreach ($tool in @('软件下载','检查更新','打开 Codex 配置文件夹','导出诊断日志','恢复原 Codex 配置','重置 Codex 登录…','退出接入助手')) {
         if ([KeyDockWindowProbe]::Child($handle,'visible-button',$tool) -ne [IntPtr]::Zero) {
             throw "Secondary action remains visible outside of More Actions: $tool"
         }
@@ -265,11 +265,14 @@ try {
     [KeyDockWindowProbe]::Enter($serverField,$origin)
     $moreMenu = Open-MoreActions $handle
     $labels = [KeyDockWindowProbe]::MenuLabels($moreMenu)
-    if (($labels -join '|') -cne '软件下载|检查更新||打开 Codex 配置文件夹|导出诊断日志||恢复原 Codex 配置|退出接入助手') {
+    if (($labels -join '|') -cne '软件下载|检查更新||打开 Codex 配置文件夹|导出诊断日志||恢复原 Codex 配置|重置 Codex 登录…||退出接入助手') {
         throw 'More Actions is missing a secondary action or a separator.'
     }
     if ([KeyDockWindowProbe]::IsMenuItemEnabled($moreMenu,6)) {
         throw 'Restore must be disabled before enrollment.'
+    }
+    if (-not [KeyDockWindowProbe]::IsMenuItemEnabled($moreMenu,7)) {
+        throw 'Login reset must be available even without a managed Codex configuration.'
     }
     [KeyDockWindowProbe]::ChooseMenuItem($moreMenu,'检查更新')
     $updateDialog = Wait-For 'update confirmation using the entered server without a Device Key' {
@@ -427,6 +430,37 @@ try {
     [KeyDockWindowProbe]::HideViaClose($restoreDialog)
     $null = Wait-For 'restore cancelled' { -not [KeyDockWindowProbe]::IsWindowVisible($restoreDialog) }
     if ((Get-FileHash $config).Hash -ne $beforeRestore) { throw 'Cancelling restore changed the Codex configuration.' }
+
+    # A login reset is a separate action. Close the warning without approving it.
+    $fixtureAuth = Join-Path $env:CODEX_HOME 'auth.json'
+    if (Test-Path -LiteralPath $fixtureAuth) { throw 'Unexpected login file in the disposable Codex home.' }
+    [IO.File]::WriteAllText($fixtureAuth, '{"OPENAI_API_KEY":"synthetic-cancel-test"}')
+    $authBeforeReset = (Get-FileHash -LiteralPath $fixtureAuth).Hash
+    $deviceBeforeReset = (Get-FileHash -LiteralPath (Join-Path $state 'device.bin')).Hash
+    Invoke-MoreAction $handle '重置 Codex 登录…'
+    $resetDialog = Wait-For 'Codex login reset warning' {
+        $h = [KeyDockWindowProbe]::Window($process.Id,'#32770','重置 Codex 登录')
+        if ($h -ne [IntPtr]::Zero -and [KeyDockWindowProbe]::IsWindowVisible($h)) { $h }
+    }
+    $warning = Wait-For 'Codex login reset warning text' {
+        $label = [KeyDockWindowProbe]::Child($resetDialog,'label-prefix','请先完全退出 Codex')
+        if ($label -ne [IntPtr]::Zero) { [KeyDockWindowProbe]::Text($label) }
+    }
+    if (-not $warning.Contains($env:CODEX_HOME) -or -not $warning.Contains('API Key') -or -not $warning.Contains('登录凭据不备份')) {
+        throw 'The reset warning omits the affected Codex home or login impact.'
+    }
+    [KeyDockWindowProbe]::HideViaClose($resetDialog)
+    $null = Wait-For 'Codex login reset cancelled without clearing access results' {
+        [KeyDockWindowProbe]::Child($handle,'label','已取消重置 Codex 登录。') -ne [IntPtr]::Zero -and
+        [KeyDockWindowProbe]::CheckStatus($handle,'Codex 配置','完成','synthetic-model') -and
+        [KeyDockWindowProbe]::CheckStatus($handle,'模型连通','完成',$null)
+    }
+    if ((Get-FileHash -LiteralPath $config).Hash -ne $beforeRestore -or
+        (Get-FileHash -LiteralPath $fixtureAuth).Hash -ne $authBeforeReset -or
+        (Get-FileHash -LiteralPath (Join-Path $state 'device.bin')).Hash -ne $deviceBeforeReset) {
+        throw 'Cancelling login reset changed the Codex configuration, login or device enrollment.'
+    }
+    Remove-Item -LiteralPath $fixtureAuth
 
     # Rechecking access uses the paired device even with unsaved form edits.
     $configBeforeRecheck = (Get-FileHash $config).Hash

@@ -276,6 +276,11 @@ func kdMacCodexConfigFolder() *C.char {
 	return C.CString(dir)
 }
 
+//export kdMacCodexHome
+func kdMacCodexHome() *C.char {
+	return C.CString(window.controller.CodexHome())
+}
+
 //export kdMacAction
 func kdMacAction(action C.int, first, second *C.char) {
 	firstValue, secondValue := C.GoString(first), C.GoString(second)
@@ -333,6 +338,9 @@ func kdMacAction(action C.int, first, second *C.char) {
 		case C.KD_RESTORE:
 			err = controller.Restore()
 			message = "已恢复原 Codex 配置"
+		case C.KD_RESET_CODEX_LOGIN:
+			err = controller.ResetCodexLogin(ctx)
+			message = "已重置 Codex 登录。请重新打开 Codex 并登录。"
 		case C.KD_EXPORT:
 			if err = controller.ExportDiagnostics(firstValue); err != nil {
 				err = errors.New("无法保存诊断日志，请选择可写入的位置后重试")

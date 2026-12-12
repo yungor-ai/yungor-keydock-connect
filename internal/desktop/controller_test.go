@@ -665,3 +665,67 @@ func TestStateUsesTheCombinedBackendRead(t *testing.T) {
 		t.Fatalf("combined read diverged after %d call(s):\n%+v\nvs\n%+v", combinedCalls, combined, fallback)
 	}
 }
+
+func TestResetCodexLoginIsExplicitAndKeepsEnrollment(t *testing.T) {
+	c, p := deviceTest(t)
+	calls := 0
+	c.ops.ResetLogin = func(ctx context.Context, home, dir string) error {
+		if home != c.CodexHome() || dir != c.stateDir {
+			t.Fatal("target differs from confirmation")
+		}
+		calls++
+		return c.ops.Restore(home, dir)
+	}
+	if err := c.Connect(t.Context(), address, enrollmentKey, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Restore(); err != nil || calls != 0 {
+		t.Fatal("restore performed a login reset")
+	}
+	if err := c.Connect(t.Context(), address, "", nil); err != nil {
+		t.Fatal(err)
+	}
+	p.mode = proxy.ModeSystem
+	c.ops.ListModels = func(context.Context, connect.Profile) ([]connect.Model, error) {
+		return []connect.Model{{ID: "fixture-model"}}, nil
+	}
+	if err := c.RefreshModels(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	before := c.State()
+	if len(before.ModelChecks) != 1 {
+		t.Fatal("missing fixture model")
+	}
+	enrollment, err := os.ReadFile(c.devicePath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.operation.Lock()
+	err = c.ResetCodexLogin(t.Context())
+	c.operation.Unlock()
+	if !errors.Is(err, errBusy) || calls != 0 {
+		t.Fatal("reset while busy")
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := c.ResetCodexLogin(ctx); !errors.Is(err, context.Canceled) || calls != 0 {
+		t.Fatal("reset after cancellation")
+	}
+	if err := c.ResetCodexLogin(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	after := c.State()
+	if calls != 1 || after.Configured || after.Restorable || !after.Paired || !after.Subscription || after.ProxyMode != proxy.ModeSystem || p.stops != 0 ||
+		len(after.ModelChecks) != 0 || after.ModelEnrollment == before.ModelEnrollment {
+		t.Fatal("stale status or changed device or proxy")
+	}
+	if data, err := os.ReadFile(c.devicePath()); err != nil || !bytes.Equal(enrollment, data) {
+		t.Fatal("changed device record")
+	}
+	if err := c.ResetCodexLogin(t.Context()); err != nil || calls != 2 {
+		t.Fatal("reset unavailable without a baseline")
+	}
+	if err := c.Connect(t.Context(), address, "", nil); err != nil || !c.State().Configured {
+		t.Fatal("could not reconnect with saved enrollment")
+	}
+}

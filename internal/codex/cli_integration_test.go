@@ -517,3 +517,69 @@ func TestInstalledCodexWithLocalGateway(t *testing.T) {
 	}
 	t.Logf("%s completed a Codex turn with the real MCP worker: persisted generation approval, one successful edit, both files byte-exact", model)
 }
+
+// The installed CLI sees only a synthetic API key in a disposable file store.
+// No login request, OS credential, or real gateway is required.
+func TestInstalledCodexResetLogin(t *testing.T) {
+	binary := os.Getenv("KEYDOCK_CODEX_TEST_BINARY")
+	if binary == "" {
+		t.Skip("set KEYDOCK_CODEX_TEST_BINARY to opt in")
+	}
+	if !filepath.IsAbs(binary) {
+		t.Fatal("expected absolute native binary path")
+	}
+	root, profile, dir := t.TempDir(), t.TempDir(), t.TempDir()
+	for _, key := range []string{"HOME", "USERPROFILE", "CFFIXED_USER_HOME", "CODEX_HOME"} {
+		t.Setenv(key, root)
+	}
+	for _, key := range []string{"OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_AUTH_JSON", "CODEX_ACCESS_TOKEN"} {
+		t.Setenv(key, "")
+	}
+	for _, key := range []string{"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"} {
+		t.Setenv(key, "http://127.0.0.1:1")
+	}
+	const config = "cli_auth_credentials_store = 'file'\n"
+	mustWrite(t, filepath.Join(root, "config.toml"), config)
+	mustWrite(t, filepath.Join(profile, "config.toml"), config)
+	const login = `{"auth_mode":"apikey","OPENAI_API_KEY":"sk-synthetic-offline-test"}`
+	mustWrite(t, filepath.Join(profile, "auth.json"), login)
+	status := func(loggedIn bool) {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, binary, "login", "status")
+		cmd.Dir = profile
+		cmd.Env = append(cmd.Environ(), "CODEX_HOME="+profile)
+		out, err := cmd.CombinedOutput()
+		if loggedIn {
+			if err != nil {
+				t.Fatalf("CLI did not recognize the fixture: %v", err)
+			}
+		} else if err == nil || !strings.Contains(strings.ToLower(string(out)), "not logged in") {
+			t.Fatal("CLI did not confirm the signed-out state")
+		}
+	}
+	status(true)
+	store := testStore(t)
+	if err := store.apply(profile, dir, gateway, "assigned", fixtureKey); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(dir, stateName)); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.resetLogin(t.Context(), profile, dir, nil); err != nil {
+		t.Fatal(err)
+	}
+	status(false)
+	// Exercise the command used for OS stores, still pointing it exclusively
+	// at this disposable file profile to avoid accessing a real keychain.
+	mustWrite(t, filepath.Join(profile, "auth.json"), login)
+	status(true)
+	if err := runLogout(t.Context(), binary, profile); err != nil {
+		t.Fatal(err)
+	}
+	status(false)
+	if read(t, filepath.Join(root, "config.toml")) != config {
+		t.Fatal("changed the inherited home")
+	}
+}

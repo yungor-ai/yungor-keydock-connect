@@ -74,12 +74,13 @@ static NSString *const reopenNotification = @"ai.yungor.keydock-connect.reopen";
 @property NSMenuItem *codexFolderItem;
 @property NSMenuItem *exportItem;
 @property NSMenuItem *restoreItem;
+@property NSMenuItem *resetCodexLoginItem;
 @property int proxyMode;
 @property BOOL busy;
 @property BOOL quitting;
 @property BOOL installingUpdate;
 @property BOOL restorable;
-@property BOOL restoring;
+@property int currentAction;
 @property BOOL paired;
 @property BOOL subscription;
 @property BOOL networkChecking;
@@ -503,6 +504,8 @@ static NSGridView *checkGrid(NSArray<NSArray<NSView *> *> *checks, NSUInteger st
     self.exportItem = [self addTool:@"导出诊断日志" action:@selector(exportLog:) toMenu:more.menu];
     [more.menu addItem:NSMenuItem.separatorItem];
     self.restoreItem = [self addTool:@"恢复原 Codex 配置" action:@selector(restore:) toMenu:more.menu];
+    self.resetCodexLoginItem = [self addTool:@"重置 Codex 登录…" action:@selector(resetCodexLogin:) toMenu:more.menu];
+    [more.menu addItem:NSMenuItem.separatorItem];
     NSMenuItem *quit = [more.menu addItemWithTitle:@"退出接入助手" action:@selector(terminate:) keyEquivalent:@""];
     quit.target = NSApp;
     NSTextField *menuBarHint = label(@"关闭窗口后可从菜单栏打开", 12, NSFontWeightRegular, secondary);
@@ -751,6 +754,7 @@ static NSGridView *checkGrid(NSArray<NSArray<NSView *> *> *checks, NSUInteger st
     self.codexFolderItem.enabled = idle;
     self.exportItem.enabled = idle;
     self.restoreItem.enabled = idle && self.restorable;
+    self.resetCodexLoginItem.enabled = idle;
     [self renderModels];
     [self renderProxy];
 }
@@ -963,7 +967,7 @@ static NSGridView *checkGrid(NSArray<NSArray<NSView *> *> *checks, NSUInteger st
     if (self.busy || self.quitting) return;
     self.busy = YES;
     self.operationNotice = field;
-    self.restoring = action == KD_RESTORE;
+    self.currentAction = action;
     [self updateButtons];
     [self showNotice:progress failure:NO inField:field];
     kdMacAction(action, (char *)first.UTF8String, (char *)second.UTF8String);
@@ -1072,6 +1076,41 @@ static NSGridView *checkGrid(NSArray<NSArray<NSView *> *> *checks, NSUInteger st
         } else {
             [self showNotice:@"已取消恢复原 Codex 配置" failure:NO inField:self.toolsNotice];
         }
+    }];
+}
+
+- (void)resetCodexLogin:(id)sender {
+    if (self.busy || self.quitting || self.window.attachedSheet) return;
+    char *value = kdMacCodexHome();
+    NSString *home = str(value);
+    free(value);
+    if (!home.length) {
+        [self showNotice:@"无法确定 Codex 目录，未执行重置。" failure:YES inField:self.toolsNotice];
+        return;
+    }
+    NSAlert *alert = [NSAlert new];
+    alert.alertStyle = NSAlertStyleWarning;
+    alert.messageText = @"重置 Codex 登录？";
+    alert.informativeText = [NSString stringWithFormat:
+        @"请先完全退出 Codex，并关闭正在使用它的终端和编辑器。\n\n"
+        @"仅处理当前 Codex 目录\n%@\n\n"
+        @"将解除 KeyDock 接入，清除已保存的 Codex 账号和 API Key 登录信息。共用此目录的客户端需重新登录。\n"
+        @"如需修改 config.toml，会先备份该文件。登录凭据不备份。使用系统凭据库时，Codex 可能撤销对应会话授权。\n\n"
+        @"保留聊天记录、项目、Connect 设备授权和代理状态。", home];
+    NSButton *cancel = [alert addButtonWithTitle:@"取消"];
+    NSButton *reset = [alert addButtonWithTitle:@"重置登录"];
+    cancel.keyEquivalent = @"\e";
+    reset.keyEquivalent = @"";
+    reset.hasDestructiveAction = YES;
+    alert.window.defaultButtonCell = cancel.cell;
+    alert.window.initialFirstResponder = cancel;
+    [alert beginSheetModalForWindow:self.window completionHandler:^(NSModalResponse response) {
+        if (self.quitting) return;
+        if (response != NSAlertSecondButtonReturn) {
+            [self showNotice:@"已取消重置 Codex 登录。" failure:NO inField:self.toolsNotice];
+            return;
+        }
+        [self runAction:KD_RESET_CODEX_LOGIN first:nil second:nil progress:@"正在重置 Codex 登录…" inField:self.toolsNotice];
     }];
 }
 
@@ -1273,15 +1312,28 @@ void kdFinishOperation(const char *message, int failed) {
             if (ui.quitting) return;
             ui.busy = NO;
             if (ui.operationNotice == ui.modelNotice && !failed) ui.pendingModel = nil;
+            if (ui.currentAction == KD_RESET_CODEX_LOGIN) {
+                // A partial reset also invalidates the previous local check results.
+                [ui resetChecksFrom:KD_CHECK_CODEX through:KD_CHECK_MODEL];
+                [ui showNotice:@"" failure:NO inField:ui.accessNotice];
+                [ui showNotice:@"" failure:NO inField:ui.modelNotice];
+                [ui showNotice:@"" failure:NO inField:ui.modelCheckNotice];
+                [ui showNotice:failed ? @"" : @"如需恢复 KeyDock 接入，请点击「连接并测试」。"
+                        failure:NO inField:ui.connectionNotice];
+                if (!failed) {
+                    ui.pendingModel = nil;
+                    [ui.modelPicker selectItemAtIndex:0];
+                }
+            }
             [ui updateButtons];
             [ui showNotice:notice failure:failed inField:ui.operationNotice];
             ui.operationNotice = nil;
-            if (ui.restoring && !failed) {
+            if (ui.currentAction == KD_RESTORE && !failed) {
                 [ui resetChecksFrom:KD_CHECK_CODEX through:KD_CHECK_MODEL];
                 [ui showNotice:@"已恢复原 Codex 配置。请完全退出 Codex，再打开并新建对话。"
                         failure:NO inField:ui.connectionNotice];
             }
-            ui.restoring = NO;
+            ui.currentAction = 0;
         });
     }
 }
@@ -1346,7 +1398,7 @@ void kdFinishTermination(const char *failure) {
             ui.installingUpdate = NO;
             ui.quitting = NO;
             ui.busy = NO;
-            ui.restoring = NO;
+            ui.currentAction = 0;
             if (ui.modelChecksRunning) {
                 ui.modelChecksRunning = NO;
                 ui.modelChecksStopping = NO;

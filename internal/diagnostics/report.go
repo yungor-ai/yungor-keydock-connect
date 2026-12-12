@@ -27,6 +27,7 @@ var stageLabels = map[string]string{
 	"device":                     "设备接入",
 	"codex":                      "Codex 配置",
 	"codex.restore":              "恢复 Codex 配置",
+	"codex.reset_login":          "重置 Codex 登录",
 	"codex.launch":               "启动 Codex",
 	"model":                      "模型连通",
 	"proxy":                      "代理连通",

@@ -81,6 +81,19 @@ macOS 的默认图片目录是 `~/Library/Application Support/Yungor/KeyDockConn
 - 设备密钥和服务端返回的个人资料由 Windows 当前用户的 DPAPI 加密保存。从免安装版改用正式安装包时，先退出旧副本，从开始菜单打开新版助手，再点击 **连接并测试**，让 Codex 使用新位置的凭据助手。
 - 从旧版用户目录安装迁移时，在原 Windows 账号中退出托盘里的助手并通过 Windows「设置」→「应用」卸载旧版，再双击新版安装包，在 Windows 提示时批准安装。旧版卸载会恢复原 Codex 配置并清除已保存的设备授权，请准备好设备密钥。已装在 Program Files 的版本可退出后直接升级。
 
+## 重新登录 Codex
+
+如果只想撤销接入并保留原登录，请先使用「更多操作」里的 **恢复原 Codex 配置**。原备份丢失、接入设置被改动或需要重新登录时，可在 Windows 和 macOS 使用独立的 **重置 Codex 登录…**。即使恢复按钮不可用，也能打开重置确认框。
+
+1. 保存工作并完全退出 Codex，关闭正在使用 Codex 的终端和编辑器。
+2. 在 Connect 底部选择「更多操作」→「重置 Codex 登录…」。核对确认框里的配置目录（默认为用户主目录下的 `.codex`，也可由 `CODEX_HOME` 指定）。同一目录的 CLI 和编辑器扩展共享登录。默认选择取消。
+3. 确认后，助手会先备份需要修改的 `config.toml`，解除该目录中的 KeyDock 模型和生图接入，再清除保存的 Codex 登录信息。登录文件不备份。聊天记录、项目设置、Connect 设备授权和代理状态保留。
+4. 重新打开 Codex，使用自己的账号或 API Key 登录。以后要再次使用 KeyDock，再到 Connect 点击 **连接并测试**。
+
+默认文件模式只删除当前目录的 `auth.json`。使用 `keyring` 或 `auto` 时，助手调用 [Codex 官方退出命令](https://developers.openai.com/codex/cli/reference/#codex-logout)，这可能撤销对应的会话授权。请以普通用户身份运行助手并确保能找到 Codex CLI。环境变量、其他提供商、浏览器登录及组织强制的登录策略仍可能影响登录方式。有关凭据存储的细节可参阅 [Codex 登录文档](https://developers.openai.com/codex/auth/)。
+
+配置损坏、目录不明确或备份失败时，助手会停止，避免误删。若提示配置已处理但退出未完成，请完全退出 Codex 后重试。无法解密或属于其他目录的 Connect 恢复记录会保留，如后续重新接入或卸载报错，请联系管理员核对系统账号和 `CODEX_HOME`。
+
 ## Codex 配置历史
 
 点击 **连接并测试** 或 **保存模型** 时，Connect 会在覆盖 `config.toml` 前，将文件原文保存到同一目录的 `config.toml.keydock-backup-日期-时间`。保存期间遇到 Codex 或编辑器写入时，Connect 会自动重新合并一次，然后备份并完成保存。备份失败时保留当前配置。

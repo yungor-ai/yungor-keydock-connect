@@ -35,6 +35,7 @@ type Backend struct {
 	Apply              func(home, stateDir, base, model, key string) error
 	SetModel           func(home, stateDir, base, model, key string) error
 	Restore            func(home, stateDir string) error
+	ResetLogin         func(ctx context.Context, home, stateDir string) error
 	Configured         func(home, stateDir string) bool
 	MatchingModel      func(home, stateDir, base, key string) (string, error)
 	State              func(home, stateDir, base, key string) (model string, configured bool, err error)
@@ -47,7 +48,7 @@ type Backend struct {
 func SystemBackend(stateDir string) Backend {
 	client := connect.Client{}
 	return Backend{
-		Apply: codex.Apply, SetModel: codex.SetModel, Restore: codex.Restore,
+		Apply: codex.Apply, SetModel: codex.SetModel, Restore: codex.Restore, ResetLogin: codex.ResetLogin,
 		Configured: codex.Configured, MatchingModel: codex.MatchingModel, State: codex.State,
 		Protect:   func(data []byte) ([]byte, error) { return codex.ProtectForState(stateDir, data) },
 		Unprotect: func(data []byte) ([]byte, error) { return codex.UnprotectForState(stateDir, data) },
@@ -120,6 +121,9 @@ func (c *Controller) devicePath() string { return filepath.Join(c.stateDir, "dev
 func (c *Controller) snapshot() enrollment { c.mu.RLock(); defer c.mu.RUnlock(); return c.device }
 
 func (c *Controller) ServerURL() string { return c.snapshot().ServerURL }
+
+// CodexHome identifies the target in the confirmation dialog without creating it.
+func (c *Controller) CodexHome() string { return c.home }
 
 // EnsureCodexConfigFolder prepares the folder for an explicit file-manager action.
 func (c *Controller) EnsureCodexConfigFolder() (string, error) {
@@ -208,18 +212,23 @@ func (c *Controller) persist(p enrollment) error {
 		c.checkedAt, c.refreshFailed = time.Time{}, false
 	}
 	if c.device.BaseURL != p.BaseURL || c.device.Key != p.Key || c.device.ServerURL != p.ServerURL || c.device.DeviceKey != p.DeviceKey {
-		c.modelCatalog, c.modelCatalogError = nil, ""
-		c.modelCatalogRequest++
-		c.modelEnrollment++
-		c.modelChecks, c.modelChecking = nil, nil
-		if c.cancelModelChecks != nil {
-			c.cancelModelChecks()
-			c.cancelModelChecks = nil
-		}
+		c.invalidateModelsLocked()
 	}
 	c.device = p
 	c.mu.Unlock()
 	return nil
+}
+
+// Discard outstanding catalog requests as well as completed checks.
+func (c *Controller) invalidateModelsLocked() {
+	c.modelCatalog, c.modelCatalogError = nil, ""
+	c.modelCatalogRequest++
+	c.modelEnrollment++
+	c.modelChecks, c.modelChecking = nil, nil
+	if c.cancelModelChecks != nil {
+		c.cancelModelChecks()
+		c.cancelModelChecks = nil
+	}
 }
 
 func (c *Controller) saveEnrollment(p enrollment) error {
@@ -517,6 +526,26 @@ func (c *Controller) Restore() error {
 	}
 	defer c.operation.Unlock()
 	return c.recordAction("codex.restore", func() error { return c.ops.Restore(c.home, c.stateDir) })
+}
+
+// ResetCodexLogin is only invoked by the confirmed desktop action. Never
+// couple it to restore, uninstall, or automatic recovery on startup.
+func (c *Controller) ResetCodexLogin(ctx context.Context) error {
+	if !c.operation.TryLock() {
+		return errBusy
+	}
+	defer c.operation.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	err := c.recordAction("codex.reset_login", func() error {
+		return c.ops.ResetLogin(ctx, c.home, c.stateDir)
+	})
+	// The local provider can be detached even if Codex fails to log out.
+	c.mu.Lock()
+	c.invalidateModelsLocked()
+	c.mu.Unlock()
+	return err
 }
 
 // The shell cancels any in-progress action before calling Close. Wait until it

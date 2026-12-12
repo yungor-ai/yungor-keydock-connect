@@ -64,6 +64,7 @@ type nativeWindow struct {
 	accessCheck                  *walk.PushButton
 	downloads, checkUpdates      *walk.Action
 	codexFolder, export, restore *walk.Action
+	resetLogin                   *walk.Action
 	state                        desktop.State
 	cleaned                      bool
 	results                      map[string]desktop.Check
@@ -328,6 +329,7 @@ func (ui *nativeWindow) enable() {
 	ui.accessCheck.SetEnabled(idle && ui.state.Paired)
 	ui.codexFolder.SetEnabled(idle)
 	ui.restore.SetEnabled(idle && ui.state.Restorable)
+	ui.resetLogin.SetEnabled(idle)
 	ui.export.SetEnabled(idle)
 	ui.timeSettings.SetEnabled(idle)
 	ui.downloads.SetEnabled(idle)
@@ -486,12 +488,60 @@ func (ui *nativeWindow) restoreCodex() {
 			ui.setMessage(err.Error(), ui.colors.danger)
 			return
 		}
-		delete(ui.results, "codex")
-		delete(ui.results, "model")
-		ui.renderChecks()
-		ui.setNotice(ui.modelNotice, "", ui.colors.muted)
+		ui.clearCodexChecks()
 		ui.setNotice(ui.connectionNotice, "已恢复原 Codex 配置，再次使用时请连接并测试。", ui.colors.muted)
 		ui.setMessage("已恢复原 Codex 配置。请完全退出 Codex，再打开并新建对话。", ui.colors.success)
+	})
+}
+
+func (ui *nativeWindow) clearCodexChecks() {
+	delete(ui.results, "codex")
+	delete(ui.results, "model")
+	ui.renderChecks()
+	ui.setNotice(ui.modelNotice, "", ui.colors.muted)
+}
+
+func (ui *nativeWindow) resetCodexLogin() {
+	if ui.cancel != nil || ui.quitting || ui.choosingExportPath || ui.confirmingAction || ui.modelCheckDialog != nil {
+		return
+	}
+	home := ui.controller.CodexHome()
+	if home == "" {
+		ui.setMessage("无法确定 Codex 目录，未执行重置。", ui.colors.danger)
+		return
+	}
+	message := "请先完全退出 Codex，并关闭正在使用它的终端和编辑器。\n\n" +
+		"仅重置以下 Codex 目录的登录\n" + home + "\n\n" +
+		"将解除 KeyDock 接入，清除已保存的 Codex 账号和 API Key 登录信息。共用此目录的客户端需重新登录。\n" +
+		"如需修改 config.toml，会先备份该文件。登录凭据不备份。使用系统凭据库时，Codex 可能撤销对应会话授权。\n\n" +
+		"保留聊天记录、项目、Connect 设备授权和代理状态。"
+	ui.confirmingAction = true
+	choice := walk.MsgBox(ui.window, "重置 Codex 登录", message, walk.MsgBoxOKCancel|walk.MsgBoxIconWarning|walk.MsgBoxDefButton2)
+	ui.confirmingAction = false
+	if choice == 0 {
+		ui.setMessage("无法打开确认窗口，未执行重置。", ui.colors.danger)
+		return
+	}
+	if choice != win.IDOK {
+		ui.setMessage("已取消重置 Codex 登录。", ui.colors.muted)
+		return
+	}
+	if ui.modelListCancel != nil {
+		ui.modelListCancel()
+		ui.modelListCancel = nil
+	}
+	ui.runTask(ui.message, "正在重置 Codex 登录…", ui.controller.ResetCodexLogin, func(err error) {
+		// runTask has refreshed the local configuration. A partial reset can
+		// invalidate the previous checks even when the controller reports an error.
+		ui.clearCodexChecks()
+		ui.setNotice(ui.accessNotice, "", ui.colors.muted)
+		if err != nil {
+			ui.setNotice(ui.connectionNotice, "请核对本机 Codex 的登录和接入状态。", ui.colors.muted)
+			ui.setMessage(err.Error(), ui.colors.danger)
+			return
+		}
+		ui.setNotice(ui.connectionNotice, "如需恢复 KeyDock 接入，请点击「连接并测试」。", ui.colors.muted)
+		ui.setMessage("已重置 Codex 登录。请重新打开 Codex 并登录。", ui.colors.success)
 	})
 }
 

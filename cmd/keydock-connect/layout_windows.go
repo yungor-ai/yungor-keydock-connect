@@ -224,6 +224,8 @@ func (ui *nativeWindow) build(icon *walk.Icon) error {
 						d.Action{AssignTo: &ui.export, Text: exportDiagnosticsLabel, OnTriggered: ui.exportDiagnostics},
 						d.Separator{},
 						d.Action{AssignTo: &ui.restore, Text: "恢复原 Codex 配置", Enabled: false, OnTriggered: ui.restoreCodex},
+						d.Action{AssignTo: &ui.resetLogin, Text: "重置 Codex 登录…", OnTriggered: ui.resetCodexLogin},
+						d.Separator{},
 						d.Action{Text: "退出接入助手", OnTriggered: ui.quit},
 					}, OnClicked: ui.showMoreMenu},
 			}},

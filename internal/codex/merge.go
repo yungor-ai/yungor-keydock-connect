@@ -354,6 +354,12 @@ func (s *state) unconfigured(current snapshot) (snapshot, error) {
 // user settings and comments. It returns false if the file cannot be safely
 // parsed or cleaned as TOML.
 func sanitizeForKeyDock(current snapshot, s *state) (snapshot, bool) {
+	return sanitizeKeyDockFields(current, s, true)
+}
+
+// Login reset only removes MCP registrations identified as Connect's own.
+// Reconnecting still replaces a same-name registration to install its server.
+func sanitizeKeyDockFields(current snapshot, s *state, removeMCP bool) (snapshot, bool) {
 	if !current.Present {
 		return snapshot{}, true
 	}
@@ -373,7 +379,7 @@ func sanitizeForKeyDock(current snapshot, s *state) (snapshot, bool) {
 	bom := []byte{0xef, 0xbb, 0xbf}
 	body := bytes.TrimPrefix(current.Data, bom)
 	hasBOM := len(body) != len(current.Data)
-	if mcpValues(live) != nil {
+	if removeMCP && mcpValues(live) != nil {
 		cleaned, err := rewriteMCPServer(body, "")
 		if err != nil {
 			return snapshot{}, false
@@ -449,7 +455,7 @@ func sanitizeForKeyDock(current snapshot, s *state) (snapshot, bool) {
 				} else if _, ok := live["model_providers"].(map[string]any); !ok {
 					edits = append(edits, removeExpression(body, int(expr.Offset), int(expr.Offset+expr.Length)))
 				}
-			} else if len(path) == 1 && path[0] == "mcp_servers" {
+			} else if removeMCP && len(path) == 1 && path[0] == "mcp_servers" {
 				if _, ok := live["mcp_servers"].(map[string]any); !ok {
 					edits = append(edits, removeExpression(body, int(expr.Offset), int(expr.Offset+expr.Length)))
 				}
@@ -478,7 +484,7 @@ func sanitizeForKeyDock(current snapshot, s *state) (snapshot, bool) {
 	output.Write(body[last:])
 	result := output.Bytes()
 	parsed, err := parseSettings(result)
-	if err != nil || providerValues(parsed) != nil || mcpValues(parsed) != nil {
+	if err != nil || providerValues(parsed) != nil || (removeMCP && mcpValues(parsed) != nil) {
 		return snapshot{}, false
 	}
 	if (s == nil || !s.Original.Present) && len(bytes.TrimSpace(bytes.TrimPrefix(result, bom))) == 0 {

@@ -21,7 +21,7 @@ import (
 var conflict = errors.New("Codex 配置已被其他程序或用户修改，请点击「连接并测试」重新同步（将自动备份当前配置）")
 var profileMismatch = errors.New("本机 Codex 配置与当前设备不一致，请点击「连接并测试」同步")
 var invalidModel = errors.New("本机 Codex 未配置有效的模型")
-var missingBackup = errors.New("Codex 仍在使用 KeyDock，但找不到原配置备份，无法自动恢复")
+var missingBackup = errors.New("找不到原配置备份，Codex 仍在使用 KeyDock。如需重新登录，请选择「更多操作」里的「重置 Codex 登录…」")
 
 type snapshot struct {
 	Present bool
