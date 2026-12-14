@@ -1,7 +1,7 @@
-﻿#define AppName "KeyDock Connect"
+﻿#define AppName "KeyDock Connect Uninstall QA"
 #define AppExe "KeyDockConnect.exe"
-#define AppGuid "1F72CD21-C12E-40B7-9D93-98527EF65242"
-#define InstallDir "{commonpf64}\KeyDock Connect"
+#define AppGuid "20312BCE-04D6-422B-BCEE-569A6B50A18B"
+#define InstallDir "{commonpf64}\KeyDock Connect Uninstall QA"
 #ifndef AppVersion
   #error "Run packaging/build-installer.ps1 to supply the release version."
 #endif
@@ -149,7 +149,7 @@ var
   Ready: Boolean;
 begin
   if CurUninstallStep = usUninstall then begin
-    CreateMutex('Local\Yungor.KeyDockConnect.Uninstalling');
+    CreateMutex('Local\Yungor.KeyDockConnect.UninstallQA.Uninstalling');
     Ready := Exec(ExpandConstant('{app}\{#AppExe}'), '--prepare-uninstall',
       ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, ExitCode);
     if Ready and (ExitCode = AppRunningExitCode) then begin
