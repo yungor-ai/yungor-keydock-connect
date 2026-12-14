@@ -122,8 +122,8 @@ begin
   if CurStep <> ssDone then
     Exit;
   if LegacyInstallDetected then
-    SuppressibleMsgBox(FmtMessage(CustomMessage('LegacyInstallComplete'),
-      [ExpandConstant('{app}\{#AppExe}')]), mbInformation, MB_OK, IDOK)
+    SuppressibleMsgBox(FmtMessage(CustomMessage('LegacyInstallComplete'), [ExpandConstant('{app}\{#AppExe}')]),
+      mbInformation, MB_OK, IDOK)
   else if UpdateParentPID > 0 then
     SuppressibleMsgBox(CustomMessage('OnlineUpdateComplete'), mbInformation, MB_OK, IDOK);
 end;
