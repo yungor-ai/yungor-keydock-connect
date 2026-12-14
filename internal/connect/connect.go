@@ -192,7 +192,7 @@ func (c Client) Fetch(ctx context.Context, serverURL, deviceKey string) (DeviceC
 			case http.StatusNotFound:
 				status.message = "未找到设备接入接口（HTTP 404），请核对 KeyDock 地址和服务端版本"
 			case http.StatusConflict:
-				status.message = "设备配置尚未就绪（HTTP 409），请管理员核对默认模型、个人 Key 和 SS 订阅"
+				status.message = "设备配置尚未就绪（HTTP 409），请管理员核对默认模型、个人 Key 和代理订阅"
 			case http.StatusTooManyRequests:
 				status.message = "设备连接过于频繁（HTTP 429），请稍后重试"
 			}

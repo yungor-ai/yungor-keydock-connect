@@ -216,7 +216,7 @@ static BOOL showRow(NSView *view, BOOL show) {
 
 static NSArray<NSString *> *checkDescriptions(void) {
     return @[@"从服务器获取设备配置", @"核对本机 Codex 配置", @"发送模型测试请求",
-             @"测试设备分配的 SS 节点", @"检测 www.google.com", @"比较当前出口与 KeyDock IPv4"];
+             @"测试设备分配的代理节点", @"检测 www.google.com", @"比较当前出口与 KeyDock IPv4"];
 }
 
 static NSGridView *checkGrid(NSArray<NSArray<NSView *> *> *checks, NSUInteger start, NSUInteger end) {

@@ -37,7 +37,7 @@ var connectionStages = []checkStage{
 	{"device", "设备授权", "从服务器获取设备配置"},
 	{"codex", "Codex 配置", "核对本机 Codex 配置"},
 	{"model", "模型连通", "发送模型测试请求"},
-	{"proxy", "代理连通", "通过 SS 节点测试 HTTPS 请求"},
+	{"proxy", "代理连通", "通过代理节点测试 HTTPS 请求"},
 }
 
 var networkStages = []checkStage{

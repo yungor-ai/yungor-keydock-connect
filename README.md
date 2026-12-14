@@ -1,6 +1,6 @@
 # KeyDock Connect · KeyDock 接入助手
 
-Windows x64 和 macOS Apple Silicon 原生桌面客户端。员工填写 KeyDock 服务地址和分配给本机的设备接入密钥，助手会领取个人模型配置和 SS 订阅，更新 Codex，并在窗口中显示测试结果。
+Windows x64 和 macOS Apple Silicon 原生桌面客户端。员工填写 KeyDock 服务地址和分配给本机的设备接入密钥，助手会领取个人模型配置和代理订阅（Shadowsocks 2022 或 Hysteria2），更新 Codex，并在窗口中显示测试结果。
 
 Windows 安装包可在 KeyDock 服务的 `/software` 下载。安装需要管理员批准，程序会安装到 `%ProgramFiles%\KeyDock Connect`。安装完成后，从 Windows 开始菜单打开 **KeyDock Connect**。跨平台版本的 Windows 安装包、免安装 ZIP 和 Apple Silicon DMG 会在同一个 GitHub Release 提供。[公开发布页](https://github.com/yungor-ai/yungor-keydock-connect/releases/latest)
 
@@ -8,8 +8,10 @@ Windows 安装包可在 KeyDock 服务的 `/software` 下载。安装需要管�
 
 1. 管理员在 KeyDock 的「设备」详情中签发 **Device Key**，将 HTTPS 服务地址和设备密钥交给员工。服务端需要支持 `POST /api/connect/v1/device`。早期的 KeyDock v1.9.0 缺少此接口。
 2. 安装并打开 **KeyDock 接入助手**。在「设备接入」填写上述两项，点击 **连接并测试**。服务器地址示例为 `https://keydock.example.com`。助手会自动获取分配给设备的模型名称、模型 Key 和可用的代理订阅。
-3. 在「连接检查」点击 **查看详情**，展开设备接入和网络访问的分项结果。后续可点击 **重新检查接入**，使用已保存的设备授权复查。助手会核对 Codex 实际使用的本地配置，向配置的模型发出一条简短请求，并用临时代理核心验证 SS 节点的 HTTPS 连通性。模型测试可能产生少量用量。仅开通模型的设备会显示跳过 SS 检测。
+3. 在「连接检查」点击 **查看详情**，展开设备接入和网络访问的分项结果。后续可点击 **重新检查接入**，使用已保存的设备授权复查。助手会核对 Codex 实际使用的本地配置，向配置的模型发出一条简短请求，并用临时代理核心验证代理节点的 HTTPS 连通性。模型测试可能产生少量用量。仅开通模型的设备会显示跳过代理检测。
 4. 需要使用 Codex 时，打开已安装的桌面版或在新终端运行 `codex`。已有 Codex 进程请完全退出再打开。客户端需支持 Responses API 与命令凭据助手。需要让应用流量经过代理时，按相应平台的说明启用。
+
+同时分配两种代理节点时，连接检查优先验证 Hysteria2。日常代理按订阅规则分流。
 
 「网络访问检测」显示 Google 连通性，以及当前网络路径的公网 IPv4 与 KeyDock 服务端 IPv4 的比较结果。如果其中一端没有查到 IPv4，窗口会提示原因。切换网络后可点击 **重新检测网络**。
 
@@ -43,7 +45,7 @@ macOS 的默认图片目录是 `~/Library/Application Support/Yungor/KeyDockConn
 
 1. 在运行 macOS 13 或更新版本的 Apple Silicon Mac 上，使用正式签名并经 Apple 公证的 `KeyDockConnect-macos-arm64.dmg`。将 **KeyDock Connect** 拖到「应用程序」，再从「应用程序」打开。
 2. 填写设备授权并点击 **连接并测试**。设备资料及 Codex 恢复记录在本机加密保存，加密密钥由当前 macOS 用户的钥匙串保护。移动应用后重新连接，以便更新 Codex 的凭据助手路径。
-3. 已分配 SS 订阅的设备可以在「网络代理」选择代理模式。首次启用时，如果 macOS 打开后台项目设置，请允许 KeyDock Connect 在后台运行。助手会继续刚才的启用操作。
+3. 已分配代理订阅的设备可以在「网络代理」选择代理模式。首次启用时，如果 macOS 打开后台项目设置，请允许 KeyDock Connect 在后台运行。助手会继续刚才的启用操作。
    - **系统代理**。点击 **启用系统代理**，助手会为当前网络自动设置 HTTP、HTTPS 和 SOCKS 代理。关闭系统代理或退出助手时会恢复原设置。
    - **TUN（虚拟网卡）**。选择该模式并点击 **启用 TUN**。TUN 通过 IPv4 虚拟网卡按订阅规则分流，并为公网域名临时启用 Mihomo DNS。已有 VPN 的域名专用 DNS 继续由 macOS 选择。如果其他 VPN 或 TUN 已接管互联网路由，助手会阻止启用。请先在原工具中断开连接，再重试。
 4. 选择另一种代理模式后，点击右侧按钮确认切换。关闭窗口后代理继续运行，可从菜单栏重新打开助手。点击 **关闭 TUN** 或退出接入助手时，助手会清理虚拟网卡、路由和临时 DNS。可从菜单栏选择 **退出接入助手**，或在窗口中按 `⌘Q` 退出。
@@ -53,7 +55,7 @@ macOS 的默认图片目录是 `~/Library/Application Support/Yungor/KeyDockConn
 
 ## Windows 代理模式和订阅刷新
 
-- **系统代理**是默认模式。使用 Windows 系统代理设置的应用按订阅规则分流，普通 Windows 用户可在接入设备并取得 SS 订阅后启用。
+- **系统代理**是默认模式。使用 Windows 系统代理设置的应用按订阅规则分流，普通 Windows 用户可在接入设备并取得代理订阅后启用。
 - **TUN（虚拟网卡）**通过 Windows 路由接管 IPv4 流量，并在 KeyDock 虚拟网卡上设置 DNS。浏览器访问 Google 等代理网站时，内核保留域名并按订阅规则转发，需要查询公网地址时使用加密 DNS。关闭 TUN 后，Windows 恢复使用原网卡的 DNS。TUN 运行期间暂停 IPv6 连接，避免流量绕开虚拟网卡。使用 `KeyDockConnect-Setup-windows-x64.exe` 安装后，从托盘退出助手，在开始菜单搜索 **KeyDock Connect**，右键选择「更多」→「以管理员身份运行」，并使用当前 Windows 账号。随后选择 **TUN（虚拟网卡）** 并点击 **启用 TUN**。若 Windows 已开启其他手动代理或代理设置脚本，请先在原工具中关闭。
 - 选择代理模式后，点击右侧按钮应用。启用所选模式后，可在应用中复测实际请求，例如在 Codex 中重新试一次图片操作。
 - 启用代理时立即获取订阅。代理运行期间每小时检查一次，窗口收至托盘后也继续。配置有变化时会重载代理内核，现有连接可能短暂中断。

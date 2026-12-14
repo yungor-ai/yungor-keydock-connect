@@ -34,9 +34,9 @@ var stageLabels = map[string]string{
 	"proxy.enable":               "启用代理",
 	"proxy.disable":              "关闭代理",
 	"proxy.recover":              "恢复系统代理设置",
-	"proxy.subscription":         "下载 SS 订阅",
-	"proxy.subscription_refresh": "刷新 SS 订阅",
-	"proxy.subscription_status":  "检查 SS 订阅状态",
+	"proxy.subscription":         "下载代理订阅",
+	"proxy.subscription_refresh": "刷新代理订阅",
+	"proxy.subscription_status":  "检查代理订阅状态",
 	"proxy.refresh":              "更新运行中的代理",
 	"proxy.local_port":           "选择本地代理端口",
 	"proxy.profile":              "生成代理配置",
@@ -127,7 +127,7 @@ func renderReport(state State, events []Event, collected time.Time) string {
 	if mode == "" {
 		mode = "已关闭"
 	}
-	fmt.Fprintf(&report, "\n当前状态\n设备接入：%s\nCodex 配置：%s\n代理模式：%s\nSS 订阅：%s\n",
+	fmt.Fprintf(&report, "\n当前状态\n设备接入：%s\nCodex 配置：%s\n代理模式：%s\n代理订阅：%s\n",
 		stateLabel(state.Paired, "已接入", "未接入"), stateLabel(state.CodexConfigured, "已配置", "未配置"),
 		mode, stateLabel(state.SubscriptionAssigned, "已分配", "未分配"))
 	if !state.SubscriptionCheckedAt.IsZero() {
@@ -233,7 +233,7 @@ func failureHint(event Event) string {
 	case event.Stage == "device" && event.HTTPStatus == 404:
 		return "核对服务地址，请管理员确认设备接入接口和服务端版本。"
 	case event.Stage == "device" && event.HTTPStatus == 409:
-		return "请管理员核对分配给该设备的模型 Key 和 SS 订阅。"
+		return "请管理员核对分配给该设备的模型 Key 和代理订阅。"
 	case event.HTTPStatus == 429:
 		return "等待后再试。若持续遇到限流，请管理员核对当前配额和服务状态。"
 	case event.HTTPStatus >= 500:
@@ -241,11 +241,11 @@ func failureHint(event Event) string {
 	case event.Stage == "model":
 		return "核对分配的模型与当前 Codex 配置，请管理员确认模型和网关可用。"
 	case event.Stage == "proxy.subscription" || event.Stage == "proxy.subscription_refresh" || event.Stage == "proxy.subscription_status":
-		return "请管理员确认 SS 订阅仍然有效，再重新检查接入。"
+		return "请管理员确认代理订阅仍然有效，再重新检查接入。"
 	case event.ProxyMode == "tun" || strings.HasPrefix(event.Stage, "proxy.tun_"):
 		return "核对 TUN 检查结果、管理员权限和当前网络路由，再重新启用 TUN。"
 	case event.Stage == "proxy" || strings.HasPrefix(event.Stage, "proxy.test_"):
-		return "核对系统时间、SS 订阅和当前代理，再重新检查接入。"
+		return "核对系统时间、代理订阅和当前代理，再重新检查接入。"
 	default:
 		return "重试当前操作。若失败持续，请将报告交给管理员核对失败阶段和错误码。"
 	}

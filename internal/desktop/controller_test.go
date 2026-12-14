@@ -203,7 +203,7 @@ func TestProxyFailureOffersClockGuidance(t *testing.T) {
 	}{
 		{"slow clock in customer report", -31324 * time.Millisecond, errors.New("连接中断"), []string{"慢了 30 秒以上", syncHint}},
 		{"fast clock", 85 * time.Second, errors.New("连接中断"), []string{"快了 30 秒以上", syncHint}},
-		{"clock difference unconfirmed", 0, errors.New("连接中断"), []string{syncHint, "30 秒"}},
+		{"clock difference unconfirmed", 0, errors.New("连接中断"), []string{syncHint}},
 		{"proxy works despite clock difference", -31324 * time.Millisecond, nil, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -270,7 +270,7 @@ func TestExportDiagnosticsAfterProxyFailure(t *testing.T) {
 	report := string(raw)
 	for _, expected := range []string{
 		"KeyDock Connect 诊断报告", "最近失败", "近期事件",
-		"设备接入：已接入", "Codex 配置：已配置", "代理模式：系统代理", "SS 订阅：已分配",
+		"设备接入：已接入", "Codex 配置：已配置", "代理模式：系统代理", "代理订阅：已分配",
 		"当前进程管理员权限：已提升",
 	} {
 		if !strings.Contains(report, expected) {

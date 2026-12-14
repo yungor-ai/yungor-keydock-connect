@@ -3,8 +3,10 @@ package proxy
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
 	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"io"
 	"net"
@@ -24,16 +26,22 @@ const profileLimit = 512 << 10
 const tunDeviceName = "KeyDockTun"
 const windowsTUNMTU = 1500
 
-// Decode only fields that KeyDock's SS2022 feed is allowed to control.
+// Decode only fields that the KeyDock subscription may configure.
 // Credentials are passed to the core on stdin. They never enter logs or argv.
 type proxyNode struct {
-	Name     string `yaml:"name"`
-	Type     string `yaml:"type"`
-	Server   string `yaml:"server"`
-	Port     int    `yaml:"port"`
-	Cipher   string `yaml:"cipher"`
-	Password string `yaml:"password"`
-	UDP      bool   `yaml:"udp,omitempty"`
+	Name           string `yaml:"name"`
+	Type           string `yaml:"type"`
+	Server         string `yaml:"server"`
+	Port           int    `yaml:"port"`
+	Cipher         string `yaml:"cipher,omitempty"`
+	Password       string `yaml:"password"`
+	UDP            bool   `yaml:"udp,omitempty"`
+	SNI            string `yaml:"sni,omitempty"`
+	Fingerprint    string `yaml:"fingerprint,omitempty"`
+	SkipCertVerify bool   `yaml:"skip-cert-verify,omitempty"`
+	Obfs           string `yaml:"obfs,omitempty"`
+	ObfsPassword   string `yaml:"obfs-password,omitempty"`
+	Ports          string `yaml:"ports,omitempty"`
 }
 type proxyGroup struct {
 	Name     string   `yaml:"name"`
@@ -186,7 +194,23 @@ func validHost(s string) bool {
 	return true
 }
 func validNode(n proxyNode) bool {
-	if !validLabel(n.Name) || n.Type != "ss" || n.Cipher != "2022-blake3-aes-128-gcm" || !validHost(n.Server) || n.Port < 1 || n.Port > 65535 {
+	if !validLabel(n.Name) || !validHost(n.Server) || n.Port < 1 || n.Port > 65535 {
+		return false
+	}
+	if n.Type == "hysteria2" {
+		if n.Cipher != "" || n.SkipCertVerify || n.Obfs != "" || n.ObfsPassword != "" || n.Ports != "" ||
+			n.Password == "" || len(n.Password) > 1024 ||
+			strings.TrimSpace(n.Password) != n.Password || strings.IndexFunc(n.Password, unicode.IsControl) >= 0 ||
+			(n.SNI != "" && !validHost(n.SNI)) {
+			return false
+		}
+		if n.Fingerprint == "" {
+			return true
+		}
+		pin, err := hex.DecodeString(strings.ReplaceAll(n.Fingerprint, ":", ""))
+		return err == nil && len(pin) == sha256.Size
+	}
+	if n.Type != "ss" || n.Cipher != "2022-blake3-aes-128-gcm" {
 		return false
 	}
 	keys := strings.Split(n.Password, ":")
@@ -261,7 +285,7 @@ func buildRoutingProfileWithTUN(body []byte, port int, diagnostic bool, mode Mod
 	if mode != ModeSystem && mode != ModeLocal && mode != ModeTUN {
 		return nil, errors.New("代理模式无效")
 	}
-	bad := errors.New("订阅不是受支持的 KeyDock SS2022 分流配置，请重新下载连接包")
+	bad := errors.New("订阅不是受支持的 KeyDock 代理分流配置，请重新下载连接包")
 	if len(body) > profileLimit || port < 0 || port > 65535 || port == 0 && (mode != ModeTUN || tun == nil) {
 		return nil, bad
 	}
@@ -271,9 +295,14 @@ func buildRoutingProfileWithTUN(body []byte, port int, diagnostic bool, mode Mod
 		return nil, bad
 	}
 	names := map[string]bool{"DIRECT": true, "REJECT": true}
-	for _, node := range cfg.Proxies {
-		if !validNode(node) || names[node.Name] {
+	for i := range cfg.Proxies {
+		node := &cfg.Proxies[i]
+		if !validNode(*node) || names[node.Name] {
 			return nil, bad
+		}
+		if node.Type == "ss" {
+			node.SNI, node.Fingerprint, node.SkipCertVerify = "", "", false
+			node.Obfs, node.ObfsPassword, node.Ports = "", "", ""
 		}
 		names[node.Name] = true
 	}
@@ -308,11 +337,18 @@ func buildRoutingProfileWithTUN(body []byte, port int, diagnostic bool, mode Mod
 		}
 	}
 	if diagnostic {
-		// A direct fallback could make a disabled device look healthy. Put only
-		// the first device SS2022 node into this short-lived probe's profile.
-		cfg.Proxies = cfg.Proxies[:1]
+		// Test the assigned Hysteria2 endpoint even when the feed lists SS first.
+		// A fallback could hide a failure on the node being tested.
+		node := cfg.Proxies[0]
+		for _, candidate := range cfg.Proxies {
+			if candidate.Type == "hysteria2" {
+				node = candidate
+				break
+			}
+		}
+		cfg.Proxies = []proxyNode{node}
 		cfg.Groups = nil
-		cfg.Rules = []string{"MATCH," + cfg.Proxies[0].Name}
+		cfg.Rules = []string{"MATCH," + node.Name}
 	}
 	profile := struct {
 		Routing       routing          `yaml:",inline"`

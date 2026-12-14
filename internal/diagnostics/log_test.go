@@ -41,7 +41,7 @@ func TestExportRetainsBoundedSafeHistoryAcrossRestarts(t *testing.T) {
 		t.Fatalf("expected 200 history entries, got %d", len(events))
 	}
 	requireReportText(t, events[0], "成功 设备接入 [device] | 7 ms")
-	requireReportText(t, events[198], "失败 下载 SS 订阅 [proxy.subscription] | 42 ms", "HTTP 403", "(dns)")
+	requireReportText(t, events[198], "失败 下载代理订阅 [proxy.subscription] | 42 ms", "HTTP 403", "(dns)")
 	requireReportText(t, events[199], "失败 SS 代理 HTTPS 测试 [proxy.test_https] | 50 ms", "(timeout)")
 }
 

@@ -87,7 +87,7 @@ func (m *Manager) checkHTTPS(ctx context.Context, port int, target string, tlsCo
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		return errors.New("SS2022 代理未能连接到 HTTPS 测试服务")
+		return errors.New("代理节点未能连接到 HTTPS 测试服务")
 	}
 	defer resp.Body.Close()
 	observe("proxy.test_https", started, nil, resp.StatusCode, http.StatusNoContent)

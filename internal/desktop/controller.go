@@ -366,16 +366,16 @@ func (c *Controller) checkAccess(ctx context.Context, setup *accessSetup, report
 	}
 	switch {
 	case p.SubscriptionURL == "":
-		check("proxy", "skipped", "该设备未分配 SS 订阅", nil)
+		check("proxy", "skipped", "该设备未分配代理订阅", nil)
 	case ctx.Err() != nil:
 		check("proxy", "skipped", "已取消代理测试", ctx.Err())
 		problems = append(problems, ctx.Err())
 	default:
-		check("proxy", "running", "正在通过设备的 SS 节点测试连接…", nil)
+		check("proxy", "running", "正在通过设备的代理节点测试连接…", nil)
 		if err = c.proxy.Test(ctx, p.SubscriptionURL); err != nil {
 			problems = append(problems, stepError("proxy", err))
 		} else {
-			check("proxy", "ok", "已通过 SS 节点完成 HTTPS 请求", nil)
+			check("proxy", "ok", "已通过代理节点完成 HTTPS 请求", nil)
 		}
 	}
 	return errors.Join(problems...)
@@ -406,7 +406,7 @@ func proxyClockHint(skew time.Duration) string {
 		syncTime = "请在系统设置的「通用 → 日期与时间」中开启自动设置日期与时间，再复测。"
 	}
 	if skew == 0 {
-		return syncTime + "SS2022 会拒绝两端时钟相差超过 30 秒的连接。"
+		return syncTime
 	}
 	direction := "快"
 	if skew < 0 {
@@ -444,7 +444,7 @@ func (c *Controller) SetProxyMode(ctx context.Context, on bool, mode proxy.Mode)
 	}
 	url := c.snapshot().SubscriptionURL
 	if url == "" {
-		return errors.New("该设备没有可用的 SS 订阅")
+		return errors.New("该设备没有可用的代理订阅")
 	}
 	active := c.proxy.ActiveMode()
 	if active != "" {

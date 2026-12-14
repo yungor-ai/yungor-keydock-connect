@@ -85,6 +85,110 @@ func TestRejectsInvalidFeedWithoutLeakingContents(t *testing.T) {
 	}
 }
 
+const hysteria2FixtureNode = `  - name: hy2-node
+    type: hysteria2
+    server: 192.0.2.1
+    port: 24444
+    password: test-hysteria2-credential
+    sni: keydock-hy2.test
+    fingerprint: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    skip-cert-verify: false
+    dialer-proxy: untrusted.invalid
+`
+
+func TestProfilePreservesHysteria2AndMixedRouting(t *testing.T) {
+	hysteria2 := "proxies:\n" + hysteria2FixtureNode + "rules: [\"MATCH,hy2-node\"]\n"
+	mixed := strings.Replace(fixture, "proxy-groups:\n", hysteria2FixtureNode+"proxy-groups:\n", 1)
+	mixed = strings.Replace(mixed, "[Auto, test-node]", "[Auto, test-node, hy2-node]", 1)
+	for _, tc := range []struct {
+		name   string
+		source string
+		count  int
+	}{
+		{name: "Hysteria2", source: hysteria2, count: 1},
+		{name: "mixed", source: mixed, count: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw, err := buildProfile([]byte(tc.source), 23456)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var result routing
+			if err := yaml.Unmarshal(raw, &result); err != nil {
+				t.Fatal(err)
+			}
+			if len(result.Proxies) != tc.count {
+				t.Fatal("incorrect proxy count")
+			}
+			node := result.Proxies[tc.count-1]
+			if node.Type != "hysteria2" || node.SNI != "keydock-hy2.test" ||
+				node.Fingerprint != "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" ||
+				node.Password != "test-hysteria2-credential" || node.SkipCertVerify {
+				t.Fatal("Hysteria2 connection or TLS settings changed")
+			}
+			if tc.count == 2 && (result.Proxies[0].Type != "ss" || len(result.Groups) == 0 ||
+				!slices.Contains(result.Groups[0].Proxies, "hy2-node")) {
+				t.Fatal("mixed proxy or group was lost")
+			}
+			if bytes.Contains(raw, []byte("untrusted.invalid")) {
+				t.Fatal("untrusted Hysteria2 dialer survived profile filtering")
+			}
+		})
+	}
+}
+
+func TestDiagnosticPrefersAssignedHysteria2WithoutFallback(t *testing.T) {
+	hysteria2 := "proxies:\n" + hysteria2FixtureNode + "rules: [\"MATCH,DIRECT\"]\n"
+	second := strings.Replace(hysteria2FixtureNode, "name: hy2-node", "name: other-hy2", 1)
+	mixed := strings.Replace(fixture, "proxy-groups:\n", hysteria2FixtureNode+second+"proxy-groups:\n", 1)
+	for _, tc := range []struct {
+		name, source, node, kind string
+	}{
+		{name: "Shadowsocks only", source: fixture, node: "test-node", kind: "ss"},
+		{name: "Hysteria2 only", source: hysteria2, node: "hy2-node", kind: "hysteria2"},
+		{name: "Shadowsocks listed first", source: mixed, node: "hy2-node", kind: "hysteria2"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			diagnostic, err := buildRoutingProfile([]byte(tc.source), 23456, true, ModeLocal)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var result routing
+			if err := yaml.Unmarshal(diagnostic, &result); err != nil {
+				t.Fatal(err)
+			}
+			if len(result.Proxies) != 1 || result.Proxies[0].Name != tc.node || result.Proxies[0].Type != tc.kind ||
+				len(result.Groups) != 0 || !slices.Equal(result.Rules, []string{"MATCH," + tc.node}) {
+				t.Fatal("diagnostic did not use only the expected assigned node")
+			}
+		})
+	}
+}
+
+func TestHysteria2TLSValidation(t *testing.T) {
+	base := "proxies:\n" + hysteria2FixtureNode + "rules: [\"MATCH,hy2-node\"]\n"
+	for _, pair := range [][2]string{
+		{"skip-cert-verify: false", "skip-cert-verify: true"},
+		{"skip-cert-verify: false", "skip-cert-verify: false\n    obfs: salamander"},
+		{"skip-cert-verify: false", "skip-cert-verify: false\n    obfs-password: test-obfs-secret"},
+		{"skip-cert-verify: false", "skip-cert-verify: false\n    ports: 24444,24445"},
+		{"sni: keydock-hy2.test", "sni: https://keydock-hy2.test"},
+		{"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", "1234"},
+		{"password: test-hysteria2-credential", "password: \"\""},
+		{"password: test-hysteria2-credential", "password: \"\\ninvalid\""},
+	} {
+		raw := strings.Replace(base, pair[0], pair[1], 1)
+		_, err := buildProfile([]byte(raw), 23456)
+		if err == nil || strings.Contains(err.Error(), "test-hysteria2-credential") {
+			t.Fatal("invalid Hysteria2 settings accepted or leaked")
+		}
+	}
+	noPin := strings.Replace(base, "    fingerprint: \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"\n", "", 1)
+	if _, err := buildProfile([]byte(noPin), 23456); err != nil {
+		t.Fatalf("Hysteria2 using CA verification was rejected: %v", err)
+	}
+}
+
 func TestMacMixedListenerUsesIPv4(t *testing.T) {
 	raw, err := buildModeProfile([]byte(fixture+"ipv6: true\n"), 17890, ModeLocal)
 	if err != nil {

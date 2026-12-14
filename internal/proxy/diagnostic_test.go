@@ -52,7 +52,7 @@ func TestHTTPSProbeRecordsWhereTheTunnelFails(t *testing.T) {
 			m := New(dir, "")
 			m.SetDiagnostics(log)
 			err := m.checkHTTPS(context.Background(), server.Listener.Addr().(*net.TCPAddr).Port, "https://"+private+".invalid", nil)
-			if err == nil || err.Error() != "SS2022 代理未能连接到 HTTPS 测试服务" {
+			if err == nil || err.Error() != "代理节点未能连接到 HTTPS 测试服务" {
 				t.Fatalf("unexpected UI result: %v", err)
 			}
 			if err := log.Export(out, diagnostics.State{}); err != nil {

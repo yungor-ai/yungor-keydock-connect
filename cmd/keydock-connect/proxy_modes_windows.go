@@ -55,9 +55,9 @@ func (ui *nativeWindow) renderProxy() {
 	var hint string
 	switch {
 	case !active && !ui.state.Subscription && ui.state.Paired:
-		hint = "当前设备未分配 SS 订阅。"
+		hint = "当前设备未分配代理订阅。"
 	case !active && !ui.state.Subscription:
-		hint = "请先接入设备并获取 SS 订阅。"
+		hint = "请先接入设备并获取代理订阅。"
 	case current == proxy.ModeTUN && selected == current:
 		hint = "流量正通过虚拟网卡按订阅规则分流。"
 	case active && selected == current:
