@@ -96,6 +96,81 @@ const hysteria2FixtureNode = `  - name: hy2-node
     dialer-proxy: untrusted.invalid
 `
 
+const vlessFixtureUUID = "b831381d-6324-4d53-ad4f-8cda48b30811"
+const vlessFixturePublicKey = "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA"
+const vlessFixtureNode = `  - name: reality-node
+    type: vless
+    server: 192.0.2.1
+    port: 24446
+    uuid: ` + vlessFixtureUUID + `
+    flow: xtls-rprx-vision
+    tls: true
+    servername: www.example.com
+    client-fingerprint: chrome
+    reality-opts:
+      public-key: ` + vlessFixturePublicKey + `
+      short-id: "0123456789abcdef"
+    udp: true
+    packet-encoding: xudp
+`
+
+const vlessFixture = "proxies:\n" + vlessFixtureNode + "rules: [\"MATCH,reality-node\"]\n"
+const vlessMixedFixture = "proxies:\n" + hysteria2FixtureNode + vlessFixtureNode + `proxy-groups:
+  - {name: Proxy, type: select, proxies: [Auto, hy2-node, reality-node]}
+  - {name: Auto, type: url-test, proxies: [hy2-node, reality-node], url: "https://untrusted.invalid"}
+rules: ["MATCH,Proxy"]
+`
+
+func TestVLESSRealityProfile(t *testing.T) {
+	source := strings.Replace(vlessMixedFixture, "      short-id:", "      private-key: untrusted.invalid\n      short-id:", 1)
+	source = strings.Replace(source, "    udp: true", "    dialer-proxy: untrusted.invalid\n    udp: true", 1)
+	encoded, err := buildModeProfile([]byte(source), 23456, ModeTUN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cfg routing
+	if err := yaml.Unmarshal(encoded, &cfg); err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.Proxies) != 2 || cfg.Proxies[0].Type != "hysteria2" || cfg.Proxies[1].Type != "vless" {
+		t.Fatal("assigned protocols or subscription order changed")
+	}
+	node := cfg.Proxies[1]
+	want := vlessOptions{
+		UUID: vlessFixtureUUID, Flow: "xtls-rprx-vision", PacketEncoding: "xudp", TLS: true,
+		ServerName: "www.example.com", ClientFingerprint: "chrome",
+		Reality: realityOptions{PublicKey: vlessFixturePublicKey, ShortID: "0123456789abcdef"},
+	}
+	if node.VLESS != want || !node.UDP || bytes.Contains(encoded, []byte("untrusted.invalid")) {
+		t.Fatal("REALITY subscription settings changed or untrusted fields survived")
+	}
+	if len(cfg.Groups) != 3 || !slices.Equal(cfg.Groups[1].Proxies, []string{"hy2-node", "reality-node"}) ||
+		cfg.Groups[2].Type != "fallback" || !slices.Equal(cfg.Groups[2].Proxies, []string{"reality-node", "hy2-node"}) {
+		t.Fatal("subscription routing changed or TUN DNS could not fall back between the assigned protocols")
+	}
+}
+
+func TestVLESSRealityRejectsInvalidSettings(t *testing.T) {
+	for _, pair := range [][2]string{
+		{"tls: true", "tls: false"},
+		{"tls: true", "tls: true\n    skip-cert-verify: true"},
+		{"tls: true", "tls: true\n    network: ws"},
+		{vlessFixtureUUID, "invalid-uuid"},
+		{"flow: xtls-rprx-vision", "flow: xtls-rprx-vision-udp443"},
+		{"servername: www.example.com", "servername: https://www.example.com"},
+		{"client-fingerprint: chrome", "client-fingerprint: none"},
+		{"packet-encoding: xudp", "packet-encoding: packetaddr"},
+		{vlessFixturePublicKey, "too-short"},
+		{"0123456789abcdef", "0xz"},
+		{"0123456789abcdef", "0123456789abcdef00"},
+	} {
+		source := strings.Replace(vlessFixture, pair[0], pair[1], 1)
+		if _, err := buildProfile([]byte(source), 23456); err == nil || strings.Contains(err.Error(), vlessFixtureUUID) {
+			t.Fatal("invalid VLESS REALITY settings accepted or leaked")
+		}
+	}
+}
+
 func TestProfilePreservesHysteria2AndMixedRouting(t *testing.T) {
 	hysteria2 := "proxies:\n" + hysteria2FixtureNode + "rules: [\"MATCH,hy2-node\"]\n"
 	mixed := strings.Replace(fixture, "proxy-groups:\n", hysteria2FixtureNode+"proxy-groups:\n", 1)
@@ -137,7 +212,7 @@ func TestProfilePreservesHysteria2AndMixedRouting(t *testing.T) {
 	}
 }
 
-func TestDiagnosticPrefersAssignedHysteria2WithoutFallback(t *testing.T) {
+func TestDiagnosticPrefersNewAssignedProtocolWithoutFallback(t *testing.T) {
 	hysteria2 := "proxies:\n" + hysteria2FixtureNode + "rules: [\"MATCH,DIRECT\"]\n"
 	second := strings.Replace(hysteria2FixtureNode, "name: hy2-node", "name: other-hy2", 1)
 	mixed := strings.Replace(fixture, "proxy-groups:\n", hysteria2FixtureNode+second+"proxy-groups:\n", 1)
@@ -147,6 +222,8 @@ func TestDiagnosticPrefersAssignedHysteria2WithoutFallback(t *testing.T) {
 		{name: "Shadowsocks only", source: fixture, node: "test-node", kind: "ss"},
 		{name: "Hysteria2 only", source: hysteria2, node: "hy2-node", kind: "hysteria2"},
 		{name: "Shadowsocks listed first", source: mixed, node: "hy2-node", kind: "hysteria2"},
+		{name: "VLESS REALITY only", source: vlessFixture, node: "reality-node", kind: "vless"},
+		{name: "Hysteria2 listed first", source: vlessMixedFixture, node: "reality-node", kind: "vless"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			diagnostic, err := buildRoutingProfile([]byte(tc.source), 23456, true, ModeLocal)
@@ -312,9 +389,17 @@ func TestRealCoreAcceptsFilteredKeyDockConfig(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	for _, mode := range []Mode{ModeSystem, ModeTUN} {
-		t.Run(string(mode), func(t *testing.T) {
-			raw, err := buildModeProfile([]byte(fixture), 29901, mode)
+	for _, tc := range []struct {
+		name, source string
+		mode         Mode
+	}{
+		{name: "system", source: fixture, mode: ModeSystem},
+		{name: "tun", source: fixture, mode: ModeTUN},
+		{name: "vless-reality", source: vlessFixture, mode: ModeSystem},
+		{name: "vless-reality-and-hysteria2-tun", source: vlessMixedFixture, mode: ModeTUN},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw, err := buildModeProfile([]byte(tc.source), 29901, tc.mode)
 			if err != nil {
 				t.Fatal(err)
 			}

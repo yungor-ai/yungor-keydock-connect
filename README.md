@@ -1,6 +1,6 @@
 # KeyDock Connect · KeyDock 接入助手
 
-Windows x64 和 macOS Apple Silicon 原生桌面客户端。员工填写 KeyDock 服务地址和分配给本机的设备接入密钥，助手会领取个人模型配置和代理订阅（Shadowsocks 2022 或 Hysteria2），更新 Codex，并在窗口中显示测试结果。
+Windows x64 和 macOS Apple Silicon 原生桌面客户端。员工填写 KeyDock 服务地址和分配给本机的设备接入密钥，助手会领取个人模型配置和代理订阅（VLESS + REALITY、Hysteria2 或 Shadowsocks 2022），更新 Codex，并在窗口中显示测试结果。
 
 Windows 安装包可在 KeyDock 服务的 `/software` 下载。安装需要管理员批准，程序会安装到 `%ProgramFiles%\KeyDock Connect`。安装完成后，从 Windows 开始菜单打开 **KeyDock Connect**。跨平台版本的 Windows 安装包、免安装 ZIP 和 Apple Silicon DMG 会在同一个 GitHub Release 提供。[公开发布页](https://github.com/yungor-ai/yungor-keydock-connect/releases/latest)
 
@@ -11,7 +11,7 @@ Windows 安装包可在 KeyDock 服务的 `/software` 下载。安装需要管�
 3. 在「连接检查」点击 **查看详情**，展开设备接入和网络访问的分项结果。后续可点击 **重新检查接入**，使用已保存的设备授权复查。助手会核对 Codex 实际使用的本地配置，向配置的模型发出一条简短请求，并用临时代理核心验证代理节点的 HTTPS 连通性。模型测试可能产生少量用量。仅开通模型的设备会显示跳过代理检测。
 4. 需要使用 Codex 时，打开已安装的桌面版或在新终端运行 `codex`。已有 Codex 进程请完全退出再打开。客户端需支持 Responses API 与命令凭据助手。需要让应用流量经过代理时，按相应平台的说明启用。
 
-同时分配两种代理节点时，连接检查优先验证 Hysteria2。日常代理按订阅规则分流。
+同时分配多个代理节点时，连接检查依次优先验证 VLESS + REALITY、Hysteria2、Shadowsocks 2022。日常代理按订阅规则分流。
 
 「网络访问检测」显示 Google 连通性，以及当前网络路径的公网 IPv4 与 KeyDock 服务端 IPv4 的比较结果。如果其中一端没有查到 IPv4，窗口会提示原因。切换网络后可点击 **重新检测网络**。
 

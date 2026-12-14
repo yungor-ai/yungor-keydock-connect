@@ -25,23 +25,40 @@ import (
 const profileLimit = 512 << 10
 const tunDeviceName = "KeyDockTun"
 const windowsTUNMTU = 1500
+const proxyHealthURL = "https://www.gstatic.com/generate_204"
+const proxyHealthInterval = 300
 
 // Decode only fields that the KeyDock subscription may configure.
 // Credentials are passed to the core on stdin. They never enter logs or argv.
 type proxyNode struct {
-	Name           string `yaml:"name"`
-	Type           string `yaml:"type"`
-	Server         string `yaml:"server"`
-	Port           int    `yaml:"port"`
-	Cipher         string `yaml:"cipher,omitempty"`
-	Password       string `yaml:"password"`
-	UDP            bool   `yaml:"udp,omitempty"`
-	SNI            string `yaml:"sni,omitempty"`
-	Fingerprint    string `yaml:"fingerprint,omitempty"`
-	SkipCertVerify bool   `yaml:"skip-cert-verify,omitempty"`
-	Obfs           string `yaml:"obfs,omitempty"`
-	ObfsPassword   string `yaml:"obfs-password,omitempty"`
-	Ports          string `yaml:"ports,omitempty"`
+	Name           string       `yaml:"name"`
+	Type           string       `yaml:"type"`
+	Server         string       `yaml:"server"`
+	Port           int          `yaml:"port"`
+	Cipher         string       `yaml:"cipher,omitempty"`
+	Password       string       `yaml:"password,omitempty"`
+	UDP            bool         `yaml:"udp,omitempty"`
+	SNI            string       `yaml:"sni,omitempty"`
+	Fingerprint    string       `yaml:"fingerprint,omitempty"`
+	SkipCertVerify bool         `yaml:"skip-cert-verify,omitempty"`
+	Obfs           string       `yaml:"obfs,omitempty"`
+	ObfsPassword   string       `yaml:"obfs-password,omitempty"`
+	Ports          string       `yaml:"ports,omitempty"`
+	VLESS          vlessOptions `yaml:",inline"`
+}
+type vlessOptions struct {
+	UUID              string         `yaml:"uuid,omitempty"`
+	Flow              string         `yaml:"flow,omitempty"`
+	Network           string         `yaml:"network,omitempty"`
+	PacketEncoding    string         `yaml:"packet-encoding,omitempty"`
+	TLS               bool           `yaml:"tls,omitempty"`
+	ServerName        string         `yaml:"servername,omitempty"`
+	ClientFingerprint string         `yaml:"client-fingerprint,omitempty"`
+	Reality           realityOptions `yaml:"reality-opts,omitempty"`
+}
+type realityOptions struct {
+	PublicKey string `yaml:"public-key"`
+	ShortID   string `yaml:"short-id,omitempty"`
 }
 type proxyGroup struct {
 	Name     string   `yaml:"name"`
@@ -91,7 +108,7 @@ func buildTUNDNS(cfg *routing, names map[string]bool, serverURL string) *dnsSett
 	for n := 1; names[adapter]; n++ {
 		adapter = base + "-" + strconv.Itoa(n)
 	}
-	cfg.Groups = append(cfg.Groups, proxyGroup{Name: adapter, Type: "select", Proxies: []string{cfg.Proxies[0].Name}})
+	cfg.Groups = append(cfg.Groups, dnsProxyGroup(adapter, cfg.Proxies))
 
 	// A hostname-based relay must resolve before it can transport DNS.
 	// IPv4 literal DoH endpoints also avoid bootstrapping DoH with DHCP DNS.
@@ -114,6 +131,26 @@ func buildTUNDNS(cfg *routing, names map[string]bool, serverURL string) *dnsSett
 		DefaultNameServer: bootstrap, ProxyServerNameServer: bootstrap,
 		ProxyServerNameServerPolicy: map[string][]string{privatePolicy: {"system"}},
 	}
+}
+
+func dnsProxyGroup(name string, proxies []proxyNode) proxyGroup {
+	group := proxyGroup{Name: name, Type: "select", Proxies: []string{proxies[0].Name}}
+	var vless, hysteria2 []string
+	for _, node := range proxies {
+		switch node.Type {
+		case "vless":
+			vless = append(vless, node.Name)
+		case "hysteria2":
+			hysteria2 = append(hysteria2, node.Name)
+		}
+	}
+	if len(vless) > 0 {
+		group.Proxies = append(vless, hysteria2...)
+		if len(group.Proxies) > 1 {
+			group.Type, group.URL, group.Interval = "fallback", proxyHealthURL, proxyHealthInterval
+		}
+	}
+	return group
 }
 
 type snifferSettings struct {
@@ -197,6 +234,9 @@ func validNode(n proxyNode) bool {
 	if !validLabel(n.Name) || !validHost(n.Server) || n.Port < 1 || n.Port > 65535 {
 		return false
 	}
+	if n.Type == "vless" {
+		return validVLESSNode(n)
+	}
 	if n.Type == "hysteria2" {
 		if n.Cipher != "" || n.SkipCertVerify || n.Obfs != "" || n.ObfsPassword != "" || n.Ports != "" ||
 			n.Password == "" || len(n.Password) > 1024 ||
@@ -225,6 +265,35 @@ func validNode(n proxyNode) bool {
 	}
 	return true
 }
+func validVLESSNode(n proxyNode) bool {
+	v := n.VLESS
+	if !v.TLS || n.SkipCertVerify || !validHost(v.ServerName) || net.ParseIP(v.ServerName) != nil ||
+		(v.Network != "" && v.Network != "tcp") || (v.Flow != "" && v.Flow != "xtls-rprx-vision") ||
+		(v.PacketEncoding != "" && (v.PacketEncoding != "xudp" || !n.UDP)) ||
+		n.Cipher != "" || n.Password != "" || n.SNI != "" || n.Fingerprint != "" ||
+		n.Obfs != "" || n.ObfsPassword != "" || n.Ports != "" {
+		return false
+	}
+	switch v.ClientFingerprint {
+	case "chrome", "firefox", "safari", "ios", "android", "edge", "360", "qq":
+	default:
+		return false
+	}
+	if len(v.UUID) != 36 || v.UUID[8] != '-' || v.UUID[13] != '-' || v.UUID[18] != '-' || v.UUID[23] != '-' {
+		return false
+	}
+	uuid, err := hex.DecodeString(strings.ReplaceAll(v.UUID, "-", ""))
+	if err != nil || len(uuid) != 16 {
+		return false
+	}
+	publicKey, err := base64.RawURLEncoding.Strict().DecodeString(v.Reality.PublicKey)
+	if err != nil || len(publicKey) != 32 || len(v.Reality.PublicKey) != base64.RawURLEncoding.EncodedLen(32) {
+		return false
+	}
+	shortID, err := hex.DecodeString(v.Reality.ShortID)
+	return err == nil && len(shortID) <= 8
+}
+
 func validRule(rule string, names map[string]bool) bool {
 	p := strings.Split(rule, ",")
 	for i := range p {
@@ -300,6 +369,9 @@ func buildRoutingProfileWithTUN(body []byte, port int, diagnostic bool, mode Mod
 		if !validNode(*node) || names[node.Name] {
 			return nil, bad
 		}
+		if node.Type != "vless" {
+			node.VLESS = vlessOptions{}
+		}
 		if node.Type == "ss" {
 			node.SNI, node.Fingerprint, node.SkipCertVerify = "", "", false
 			node.Obfs, node.ObfsPassword, node.Ports = "", "", ""
@@ -317,8 +389,8 @@ func buildRoutingProfileWithTUN(body []byte, port int, diagnostic bool, mode Mod
 			g.Interval = 0
 		case "url-test", "fallback":
 			// The s-ui Auto group uses a connectivity test; never contact a URL supplied by the feed.
-			g.URL = "https://www.gstatic.com/generate_204"
-			g.Interval = 300
+			g.URL = proxyHealthURL
+			g.Interval = proxyHealthInterval
 		default:
 			return nil, bad
 		}
@@ -337,13 +409,16 @@ func buildRoutingProfileWithTUN(body []byte, port int, diagnostic bool, mode Mod
 		}
 	}
 	if diagnostic {
-		// Test the assigned Hysteria2 endpoint even when the feed lists SS first.
+		// Prefer the assigned VLESS REALITY endpoint, then Hysteria2.
 		// A fallback could hide a failure on the node being tested.
 		node := cfg.Proxies[0]
 		for _, candidate := range cfg.Proxies {
-			if candidate.Type == "hysteria2" {
+			if candidate.Type == "vless" {
 				node = candidate
 				break
+			}
+			if candidate.Type == "hysteria2" && node.Type == "ss" {
+				node = candidate
 			}
 		}
 		cfg.Proxies = []proxyNode{node}
