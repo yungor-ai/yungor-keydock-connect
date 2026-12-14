@@ -711,6 +711,8 @@ try {
         (Get-FileHash $deviceFile).Hash -ne $deviceHash -or (Get-FileHash $restoreFile).Hash -ne $restoreHash) {
         throw 'Continuing uninstall did not remove the app while preserving the Codex edit, recovery state and device enrollment.'
     }
+    # Inno's temporary process deletes the original uninstaller after it returns its exit code.
+    $null = Wait-For 'uninstaller removed after conflicting edit test' { -not (Test-Path -LiteralPath $uninstaller) }
 
     $setupCode = Invoke-SmokeProcess 'reinstall for missing executable test' $installer $flags 90
     if ($setupCode -ne 0) { throw "Reinstall failed ($setupCode)." }
@@ -719,10 +721,10 @@ try {
     if (-not (Test-Path -LiteralPath $registration)) { throw 'Missing uninstall registration after reinstall.' }
     Remove-Item -LiteralPath $exe
     $missingExe = Invoke-SmokeProcess 'uninstall with no executable and recovery override' $uninstaller $continueUninstallFlags 35
-    if ($missingExe -ne 0 -or (Test-Path -LiteralPath $uninstaller) -or (Test-Path -LiteralPath $registration) -or
-        (Get-FileHash $config).Hash -ne $modifiedHash) {
+    if ($missingExe -ne 0 -or (Test-Path -LiteralPath $registration) -or (Get-FileHash $config).Hash -ne $modifiedHash) {
         throw 'Continuing uninstall with no executable did not remove the installation and preserve the Codex edit.'
     }
+    $null = Wait-For 'uninstaller removed after missing executable test' { -not (Test-Path -LiteralPath $uninstaller) }
 
     $setupCode = Invoke-SmokeProcess 'reinstall for clean uninstall test' $installer $flags 90
     if ($setupCode -ne 0) { throw "Reinstall failed ($setupCode)." }
