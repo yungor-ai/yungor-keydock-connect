@@ -35,24 +35,26 @@ if ("$($versionInfo.FileMajorPart).$($versionInfo.FileMinorPart).$($versionInfo.
     throw 'The Windows installer file version differs from VERSION.'
 }
 $flags = @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART')
-$legacyRegistration = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\{1F72CD21-C12E-40B7-9D93-98527EF65242}_is1'
-if (Test-Path -LiteralPath $legacyRegistration) { throw 'The disposable runner already has a legacy install registration.' }
-$null = New-Item -Path $legacyRegistration -Force
-try {
-    $null = New-ItemProperty -LiteralPath $legacyRegistration -Name DisplayName -Value 'KeyDock Connect'
-    $setupCode = Invoke-SmokeProcess 'installation with legacy per-user registration' $installer $flags 30
-    # Inno exits with 7 when PrepareToInstall refuses to proceed.
-    if ($setupCode -ne 7 -or (Test-Path -LiteralPath $installDir)) { throw 'Setup did not stop for the legacy per-user install.' }
-} finally {
-    Remove-Item -LiteralPath $legacyRegistration
-}
+$continueUninstallFlags = $flags + '/KEYDOCKCONTINUEONRESTOREFAILURE'
 $customDir = Join-Path $env:RUNNER_TEMP ('keydock-custom-dir-' + [Guid]::NewGuid().ToString('N'))
 $setupCode = Invoke-SmokeProcess 'installation with redirected directory' $installer ($flags + ('/DIR="' + $customDir + '"')) 30
 if ($setupCode -ne 7 -or (Test-Path -LiteralPath $installDir) -or (Test-Path -LiteralPath $customDir)) {
     throw 'Setup accepted a directory outside Program Files.'
 }
-$setupCode = Invoke-SmokeProcess 'Program Files installation' $installer $flags 90
-if ($setupCode -ne 0) { throw "Installation failed ($setupCode)." }
+
+$legacyRegistration = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\{1F72CD21-C12E-40B7-9D93-98527EF65242}_is1'
+if (Test-Path -LiteralPath $legacyRegistration) { throw 'The disposable runner already has a legacy install registration.' }
+$null = New-Item -Path $legacyRegistration -Force
+try {
+    $legacyUninstaller = Join-Path $env:RUNNER_TEMP 'missing-legacy-uninstaller.exe'
+    $null = New-ItemProperty -LiteralPath $legacyRegistration -Name UninstallString -Value $legacyUninstaller
+    $setupCode = Invoke-SmokeProcess 'Program Files installation with broken legacy uninstaller' $installer $flags 90
+    if ($setupCode -ne 0 -or (Get-ItemProperty -LiteralPath $legacyRegistration).UninstallString -ne $legacyUninstaller) {
+        throw 'Setup did not install with the broken legacy registration intact.'
+    }
+} finally {
+    Remove-Item -LiteralPath $legacyRegistration
+}
 Trace-Smoke 'Checking installed files against the staged payload'
 
 # Verify installed bytes, including all notices, source archives and routing data.
@@ -639,7 +641,7 @@ try {
     }
     $mcp.Dispose()
 
-    $runningAttempt = Invoke-SmokeProcess 'uninstall while app is open' $uninstaller $flags 35
+    $runningAttempt = Invoke-SmokeProcess 'uninstall while app is open with recovery override' $uninstaller $continueUninstallFlags 35
     if ($runningAttempt -eq 0 -or -not (Test-Path $exe)) { throw 'Uninstall must stop while KeyDock Connect is running.' }
     $updateFlags = $flags + ('/KEYDOCKUPDATEPID=' + $process.Id)
     $updateWhileRunning = Invoke-SmokeProcess 'online installer while app is open' $installer $updateFlags 35
@@ -682,29 +684,55 @@ try {
     $exitCode = [KeyDockWindowProbe]::ExitStatus($exitHandle)
     Trace-Smoke "Installed application exited through the tray with code $exitCode"
     if ($exitCode -ne 0) { throw "Tray exit failed (exit $exitCode)" }
-    $setupLog = Join-Path $testRoot 'online-update-setup.log'
-    $updateAfterExit = Invoke-SmokeProcess 'online installer after app exit' $installer ($updateFlags + ('/LOG="' + $setupLog + '"')) 45
-    if ($updateAfterExit -ne 0 -or -not (Test-Path $exe) -or (Get-FileHash $config).Hash -ne $managedHash) {
-        if (Test-Path -LiteralPath $setupLog) { Get-Content -LiteralPath $setupLog -Tail 40 }
-        throw 'Online installer did not preserve the device configuration after app exit.'
-    }
 
-    # Simulate a user edit outside the app. The uninstaller must retain the
-    # credential executable and configuration until this conflict is resolved.
+    # A user edit can prevent restoration but must never prevent an in-place update.
     $externalEdit = $encoding.GetString($managed).Replace($profile.BaseURL, 'https://other.example.invalid/v1')
     if ($externalEdit -ceq $encoding.GetString($managed)) { throw 'No managed base URL to edit.' }
     [IO.File]::WriteAllText($config, $externalEdit)
     $modifiedHash = (Get-FileHash $config).Hash
+    $deviceFile = Join-Path $state 'device.bin'
+    $deviceHash = (Get-FileHash $deviceFile).Hash
+    $restoreFile = Join-Path $state 'codex-state.bin'
+    $restoreHash = (Get-FileHash $restoreFile).Hash
+    $setupLog = Join-Path $testRoot 'online-update-setup.log'
+    $updateAfterExit = Invoke-SmokeProcess 'online installer after app exit' $installer ($updateFlags + ('/LOG="' + $setupLog + '"')) 45
+    if ($updateAfterExit -ne 0 -or -not (Test-Path $exe) -or (Get-FileHash $config).Hash -ne $modifiedHash -or
+        (Get-FileHash $deviceFile).Hash -ne $deviceHash -or (Get-FileHash $restoreFile).Hash -ne $restoreHash) {
+        if (Test-Path -LiteralPath $setupLog) { Get-Content -LiteralPath $setupLog -Tail 40 }
+        throw 'Online installer did not preserve the Codex edit, recovery state and device enrollment.'
+    }
+
     $conflict = Invoke-SmokeProcess 'uninstall with a conflicting edit' $uninstaller $flags 35
     if ($conflict -eq 0 -or -not (Test-Path $exe) -or (Get-FileHash $config).Hash -ne $modifiedHash) {
-        throw 'Uninstall did not preserve the conflicting Codex configuration and helper.'
+        throw 'Unattended uninstall without consent did not preserve the conflicting Codex configuration and helper.'
     }
+    $conflict = Invoke-SmokeProcess 'uninstall with a conflicting edit and recovery override' $uninstaller $continueUninstallFlags 35
+    if ($conflict -ne 0 -or (Test-Path $exe) -or (Get-FileHash $config).Hash -ne $modifiedHash -or
+        (Get-FileHash $deviceFile).Hash -ne $deviceHash -or (Get-FileHash $restoreFile).Hash -ne $restoreHash) {
+        throw 'Continuing uninstall did not remove the app while preserving the Codex edit, recovery state and device enrollment.'
+    }
+
+    $setupCode = Invoke-SmokeProcess 'reinstall for missing executable test' $installer $flags 90
+    if ($setupCode -ne 0) { throw "Reinstall failed ($setupCode)." }
+    $uninstaller = (Get-Item (Join-Path $installDir 'unins*.exe')).FullName
+    $registration = 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\{1F72CD21-C12E-40B7-9D93-98527EF65242}_is1'
+    if (-not (Test-Path -LiteralPath $registration)) { throw 'Missing uninstall registration after reinstall.' }
+    Remove-Item -LiteralPath $exe
+    $missingExe = Invoke-SmokeProcess 'uninstall with no executable and recovery override' $uninstaller $continueUninstallFlags 35
+    if ($missingExe -ne 0 -or (Test-Path -LiteralPath $uninstaller) -or (Test-Path -LiteralPath $registration) -or
+        (Get-FileHash $config).Hash -ne $modifiedHash) {
+        throw 'Continuing uninstall with no executable did not remove the installation and preserve the Codex edit.'
+    }
+
+    $setupCode = Invoke-SmokeProcess 'reinstall for clean uninstall test' $installer $flags 90
+    if ($setupCode -ne 0) { throw "Reinstall failed ($setupCode)." }
+    $uninstaller = (Get-Item (Join-Path $installDir 'unins*.exe')).FullName
     [IO.File]::WriteAllBytes($config, $managed)
     $uninstall = Invoke-SmokeProcess 'clean uninstall' $uninstaller $flags 45
-    if ($uninstall -ne 0 -or (Test-Path $exe) -or (Get-FileHash $config).Hash -ne $originalHash) {
+    if ($uninstall -ne 0 -or (Test-Path $exe) -or (Test-Path $deviceFile) -or (Get-FileHash $config).Hash -ne $originalHash) {
         throw 'Uninstall did not remove the program and restore the original Codex configuration.'
     }
-    Write-Host 'Verified native Windows setup, authenticated HTTPS device enrollment, model probe, credential helper, close-to-tray, reopening, tray actions and guarded uninstall.'
+    Write-Host 'Verified native Windows setup, update, enrollment, model probe, credential helper, tray actions and uninstall with or without configuration recovery.'
 } catch {
     Trace-Smoke ('Failure: ' + $_.Exception.Message)
     if ($null -ne $process) {

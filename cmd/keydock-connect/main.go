@@ -21,6 +21,11 @@ import (
 	"github.com/yungor-ai/yungor-keydock-connect/internal/selfupdate"
 )
 
+// The Windows uninstaller distinguishes a running assistant from a recovery failure.
+const uninstallAppRunningExitCode = 2
+
+var errUninstallAppRunning = errors.New("请先退出 KeyDock Connect")
+
 func main() {
 	err := run(os.Args[1:])
 	if err != nil {
@@ -29,6 +34,9 @@ func main() {
 			fmt.Fprintln(os.Stderr, err)
 		} else {
 			displayError(err.Error())
+		}
+		if errors.Is(err, errUninstallAppRunning) {
+			os.Exit(uninstallAppRunningExitCode)
 		}
 		os.Exit(1)
 	}
@@ -95,10 +103,7 @@ func run(args []string) error {
 	}
 	if !locked {
 		if uninstall {
-			if runtime.GOOS == "windows" {
-				return errors.New("请先从系统托盘退出 KeyDock Connect")
-			}
-			return errors.New("请先退出 KeyDock Connect")
+			return errUninstallAppRunning
 		}
 		return reopenWindow(stateDir)
 	}
@@ -118,19 +123,19 @@ func run(args []string) error {
 		log.Record("app.start", "ok", 0, nil, 0)
 	}
 	start := time.Now()
-	err = mgr.Recover()
-	log.RecordResult("proxy.recover", start, err)
-	if err != nil {
-		return err
-	}
+	proxyErr := mgr.Recover()
+	log.RecordResult("proxy.recover", start, proxyErr)
 	if uninstall {
-		if err = codex.Restore(home, stateDir); err != nil {
+		if err := errors.Join(proxyErr, codex.Restore(home, stateDir)); err != nil {
 			return err
 		}
 		if err = os.Remove(filepath.Join(stateDir, "device.bin")); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
 		return nil
+	}
+	if proxyErr != nil {
+		return proxyErr
 	}
 	start = time.Now()
 	controller, err := desktop.NewController(home, stateDir, mgr, desktop.SystemBackend(stateDir), log)

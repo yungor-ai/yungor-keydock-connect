@@ -47,6 +47,11 @@ const
   SynchronizeProcess = $00100000;
   WaitObject0 = 0;
   ErrorInvalidParameter = 87;
+  AppRunningExitCode = 2; // uninstallAppRunningExitCode in the application
+  ContinueOnRestoreFailureOption = '/KEYDOCKCONTINUEONRESTOREFAILURE';
+
+var
+  LegacyInstallDetected: Boolean;
 
 function OpenProcess(DesiredAccess: DWORD; InheritHandle: BOOL; ProcessID: DWORD): THandle;
   external 'OpenProcess@kernel32.dll stdcall';
@@ -102,22 +107,42 @@ begin
     Result := CustomMessage('UpdateAppRunning');
     Exit;
   end;
-  // Query the original user's registration. Never run an old uninstaller
-  // from a user-writable directory under Setup's administrative token.
-  if ExecAsOriginalUser(ExpandConstant('{sys}\reg.exe'),
-    'query "HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\{{#AppGuid}}_is1"',
-    ExpandConstant('{sys}'), SW_HIDE, ewWaitUntilTerminated, ExitCode) and (ExitCode = 0) then
-    Result := CustomMessage('RemoveLegacyInstall');
+  // A stale per-user registration should still allow installation in Program Files.
+  try
+    LegacyInstallDetected := ExecAsOriginalUser(ExpandConstant('{sys}\reg.exe'),
+      'query "HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\{{#AppGuid}}_is1"',
+      ExpandConstant('{sys}'), SW_HIDE, ewWaitUntilTerminated, ExitCode) and (ExitCode = 0);
+  except
+    Log('Could not check the original user''s legacy install registration.');
+  end;
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
-  if (CurStep = ssDone) and (UpdateParentPID > 0) then
+  if CurStep <> ssDone then
+    Exit;
+  if LegacyInstallDetected then
+    SuppressibleMsgBox(FmtMessage(CustomMessage('LegacyInstallComplete'),
+      [ExpandConstant('{app}\{#AppExe}')]), mbInformation, MB_OK, IDOK)
+  else if UpdateParentPID > 0 then
     SuppressibleMsgBox(CustomMessage('OnlineUpdateComplete'), mbInformation, MB_OK, IDOK);
 end;
 
+function ContinueOnRestoreFailure: Boolean;
+var
+  Index: Integer;
+begin
+  for Index := 1 to ParamCount do begin
+    if CompareText(ParamStr(Index), ContinueOnRestoreFailureOption) = 0 then begin
+      Result := True;
+      Exit;
+    end;
+  end;
+  Result := SuppressibleMsgBox(CustomMessage('ContinueUninstall'), mbConfirmation,
+    MB_YESNO or MB_DEFBUTTON2, IDNO) = IDYES;
+end;
+
 // Run after the user confirms uninstall and before Inno removes any files.
-// Abort removal if the executable cannot restore its managed external state.
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   ExitCode: Integer;
@@ -127,9 +152,15 @@ begin
     CreateMutex('Local\Yungor.KeyDockConnect.Uninstalling');
     Ready := Exec(ExpandConstant('{app}\{#AppExe}'), '--prepare-uninstall',
       ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, ExitCode);
-    if (not Ready) or (ExitCode <> 0) then begin
-      SuppressibleMsgBox(CustomMessage('RestoreNeeded'), mbError, MB_OK, IDOK);
+    if Ready and (ExitCode = AppRunningExitCode) then begin
+      SuppressibleMsgBox(CustomMessage('UninstallAppRunning'), mbError, MB_OK, IDOK);
       Abort;
+    end;
+    if (not Ready) or (ExitCode <> 0) then begin
+      Log('KeyDock Connect could not complete configuration recovery.');
+      if not ContinueOnRestoreFailure then
+        Abort;
+      Log('Uninstall will continue with incomplete configuration recovery.');
     end;
   end;
 end;
@@ -149,7 +180,9 @@ zh.UpdateAppRunning=更新前请退出 KeyDock Connect，再重试安装。
 en.UpdateAppRunning=Exit KeyDock Connect before retrying the update.
 zh.OnlineUpdateComplete=KeyDock Connect 更新完成。请从 Windows 开始菜单重新打开。若从免安装版切换到安装版，请点一次“连接并测试”。
 en.OnlineUpdateComplete=KeyDock Connect was updated. Open it again from the Windows Start menu. If you switched from the portable edition, click Connect and Test once.
-zh.RemoveLegacyInstall=请退出旧版 KeyDock Connect，在 Windows 设置的“应用”中卸载它，然后重新运行此安装包。安装后请重新输入设备密钥。
-en.RemoveLegacyInstall=Quit the old KeyDock Connect, uninstall it under Apps in Windows Settings, and run this installer again. Enter your Device Key again after installation.
-zh.RestoreNeeded=无法安全恢复配置，已停止卸载。请在使用过 KeyDock Connect 的各 Windows 账号中恢复原 Codex 配置并退出助手，再由管理员登录自己的 Windows 账号重试卸载。如果程序文件缺失，请先重新安装。
-en.RestoreNeeded=Uninstall stopped because settings could not be safely restored. In each Windows account that used KeyDock Connect, restore the original Codex configuration and quit the app. Then sign in to the administrator's Windows account and try uninstalling again. If any program files are missing, reinstall first.
+zh.LegacyInstallComplete=新版 KeyDock Connect 已安装，旧版用户目录及其卸载项已保留。请退出旧版，从 %1 打开新版并点击“连接并测试”，更新 Codex 使用的助手路径。
+en.LegacyInstallComplete=The new KeyDock Connect is installed. The old per-user installation and uninstall entry were kept. Quit the old app, open the new app at %1, then click Connect and Test to update the helper path used by Codex.
+zh.UninstallAppRunning=KeyDock Connect 仍在运行。请从系统托盘退出助手，再重试卸载。
+en.UninstallAppRunning=KeyDock Connect is still running. Exit it from the notification area, then retry uninstalling.
+zh.ContinueUninstall=部分设置无法自动恢复。继续卸载后，Codex 可能仍引用接入助手，Windows 系统代理设置也可能需要手动调整。是否继续卸载？
+en.ContinueUninstall=Some settings could not be restored automatically. After uninstalling, Codex may still reference KeyDock Connect and you may need to adjust the Windows system proxy settings. Continue uninstalling?
